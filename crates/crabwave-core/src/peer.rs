@@ -19,6 +19,12 @@ pub const SEEK_COOLDOWN_MS: i64 = 1_000;
 pub const LATE_START_MS: i64 = 100;
 pub const PING_INTERVAL_FAST_MS: i64 = 200;
 pub const PING_INTERVAL_MS: i64 = 2_000;
+/// At most one [`PeerEffect::Warning`] about ignored queues per this long, so a hostile
+/// host can't flood the user with them.
+pub const INVALID_QUEUE_WARNING_INTERVAL_MS: i64 = 60_000;
+/// Shown when a queue from the host is ignored.
+pub const INVALID_QUEUE_WARNING: &str =
+    "ignored an invalid queue from the host (a link or track this client refuses)";
 /// Pings remembered while waiting for their pong; older ones are forgotten.
 const PINGS_IN_FLIGHT: usize = 16;
 /// Largest output latency compensation accepted, below [`crate::leader::START_LEAD_MS`] so a
@@ -67,6 +73,8 @@ pub enum PeerEffect {
     /// the next [`PeerEffect::Download`] may follow right away.
     CancelDownload(TrackId),
     Player(PlayerCmd),
+    /// Something to tell the user (fixed text, rate-limited by `Peer`).
+    Warning(&'static str),
     /// A chat line to show in the UI.
     Chat {
         from: PeerId,
@@ -95,6 +103,8 @@ pub struct Peer {
     next_ping_at: LocalMs,
     /// `sent_at` of pings not answered yet: a pong must echo one of them.
     pings: VecDeque<LocalMs>,
+    /// When the user was last told about an ignored queue.
+    warned_invalid_queue_at: Option<LocalMs>,
     /// How far ahead of the room this peer plays, to make up for its audio output's
     /// latency (e.g. Bluetooth headphones).
     output_latency_ms: i64,
@@ -116,6 +126,7 @@ impl Peer {
             last_seek_at: None,
             next_ping_at: now,
             pings: VecDeque::new(),
+            warned_invalid_queue_at: None,
             output_latency_ms: 0,
             resync: false,
         }
@@ -163,8 +174,18 @@ impl Peer {
             Message::Queue(state) => {
                 // The host is trusted with the queue's order, not with what we download or
                 // play: a queue a leader would never build is dropped whole.
-                if state.version < self.queue.version || !is_sane(&state) {
+                if state.version < self.queue.version {
                     return vec![];
+                }
+                if !is_sane(&state) {
+                    let due = self
+                        .warned_invalid_queue_at
+                        .is_none_or(|t| now.saturating_sub(t) >= INVALID_QUEUE_WARNING_INTERVAL_MS);
+                    if !due {
+                        return vec![];
+                    }
+                    self.warned_invalid_queue_at = Some(now);
+                    return vec![PeerEffect::Warning(INVALID_QUEUE_WARNING)];
                 }
                 self.queue = state;
                 let queued: HashSet<TrackId> =
@@ -415,11 +436,26 @@ mod tests {
             position_ms: -1,
             paused: false,
         });
+        let warning = [PeerEffect::Warning(INVALID_QUEUE_WARNING)];
         for bad in [bad_link, live, too_long, negative] {
             let mut peer = Peer::new(0);
-            assert_eq!(peer.handle(Message::Queue(bad), 0), []);
+            assert_eq!(peer.handle(Message::Queue(bad), 0), warning);
             assert_eq!(peer.queue(), &QueueState::default());
         }
+    }
+
+    #[test]
+    fn ignored_queues_are_reported_at_most_once_a_minute() {
+        let mut bad = queue(1, "a", &[]);
+        bad.now_playing.as_mut().unwrap().item.track.duration_ms = None;
+        let mut peer = Peer::new(0);
+        let mut warnings_at = Vec::new();
+        for now in (0..150_000).step_by(1_000) {
+            if !peer.handle(Message::Queue(bad.clone()), now).is_empty() {
+                warnings_at.push(now);
+            }
+        }
+        assert_eq!(warnings_at, [0, 60_000, 120_000]);
     }
 
     #[test]

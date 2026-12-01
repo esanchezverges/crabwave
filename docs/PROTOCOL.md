@@ -61,7 +61,8 @@ track is `now_playing` (a `queue` moving on arrives before the matching `readine
   have to trust the host with their terminal.
 - Peers don't trust the host with what they download either: a `queue` with a track that
   breaks the limits below (link, duration), more than 32 upcoming tracks or a negative
-  position is ignored whole, and each peer checks the link again before running yt-dlp.
+  position is ignored whole (the user sees one warning, at most once a minute), and each
+  peer checks the link again before running yt-dlp.
   A `pong` counts only if it echoes the `sent_at` of a ping this peer sent.
 
 ## Limits

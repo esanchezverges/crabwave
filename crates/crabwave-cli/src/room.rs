@@ -290,6 +290,7 @@ async fn session(
                     }
                 }
                 PeerEffect::Chat { from, text } => app.chat(&from, &text),
+                PeerEffect::Warning(text) => app.error(format!("* {text}")),
             }
         }
     }

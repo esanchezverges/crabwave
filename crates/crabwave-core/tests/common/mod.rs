@@ -166,6 +166,8 @@ pub struct Sim {
     downloads: Vec<FakeDownload>,
     /// (receiver, sender, text)
     pub chat: Vec<(PeerId, PeerId, String)>,
+    /// (peer, text)
+    pub warnings: Vec<(PeerId, &'static str)>,
     /// Connections being closed: (true time the last queued message arrives, peer).
     closing: Vec<(i64, PeerId)>,
     /// `Notice`s received: (receiver, text), oldest first. Kept after a peer leaves.
@@ -199,6 +201,7 @@ impl Sim {
             closing: Vec::new(),
             notices: Vec::new(),
             disconnected: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -449,6 +452,7 @@ impl Sim {
                 }
                 PeerEffect::Player(cmd) => p.player.apply(cmd, t),
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
+                PeerEffect::Warning(text) => self.warnings.push((peer.clone(), text)),
             }
         }
     }
