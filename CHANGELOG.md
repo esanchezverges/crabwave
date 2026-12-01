@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Packaging
+- **The Windows zip includes mpv and yt-dlp** (pinned versions, checked by SHA-256 when the
+  release is built; licenses in `THIRD-PARTY.md`), plus a Vulkan loader mpv needs on PCs without one.
+- **`crabwave-sandbox.cmd`** runs crabwave in Windows Sandbox (Pro/Enterprise/Education): the
+  folder is mapped read-only, and closing the window wipes everything.
+- **`crabwave.cmd`** runs it portably with the bundled tools (Windows Home), installing nothing.
+- The release workflow also runs on pull requests that touch packaging: it builds and tests the
+  bundles without publishing anything.
+
 ## 0.2.0
 
 **Breaking:** the network protocol is now `crabwave/1`, and tickets start with `cw2`. 0.1.x and 0.2.x
