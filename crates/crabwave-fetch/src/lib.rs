@@ -24,13 +24,17 @@ impl Cache {
         Ok(Self { dir })
     }
 
-    /// `$XDG_CACHE_HOME/crabwave`, falling back to `~/.cache/crabwave`.
+    /// `%LOCALAPPDATA%\\crabwave` on Windows; `$XDG_CACHE_HOME/crabwave` or
+    /// `~/.cache/crabwave` elsewhere.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("crabwave")
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
+        };
+        base.unwrap_or_else(std::env::temp_dir).join("crabwave")
     }
 
     pub fn dir(&self) -> &Path {
@@ -56,7 +60,7 @@ impl Cache {
             return Ok(path);
         }
         let template = self.dir.join(format!("{}.%(ext)s", stem(&track.id)));
-        let out = Command::new("yt-dlp")
+        let out = Command::new(program())
             .args([
                 "--format",
                 "bestaudio/best",
@@ -71,7 +75,7 @@ impl Cache {
             .arg(&track.url)
             .output()
             .await
-            .context("failed to run yt-dlp (is it installed and on PATH?)")?;
+            .context("could not run yt-dlp (run `crabwave doctor`)")?;
         if !out.status.success() {
             bail!(
                 "yt-dlp could not download {}: {}",
@@ -82,6 +86,11 @@ impl Cache {
         self.find(&track.id)
             .context("yt-dlp finished but the file is not in the cache")
     }
+}
+
+/// The yt-dlp executable: `$CRABWAVE_YTDLP` if set, else `yt-dlp` from `PATH`.
+pub fn program() -> std::ffi::OsString {
+    std::env::var_os("CRABWAVE_YTDLP").unwrap_or_else(|| "yt-dlp".into())
 }
 
 /// Filesystem-safe name for a track id (`youtube:abc-_1` → `youtube_abc-_1`).
@@ -99,7 +108,7 @@ fn stem(id: &TrackId) -> String {
 
 /// Turns a URL or search terms into a [`TrackRef`] (first search result on YouTube).
 pub async fn resolve(query: &str) -> Result<TrackRef> {
-    let out = Command::new("yt-dlp")
+    let out = Command::new(program())
         .args([
             "--dump-json",
             "--no-playlist",
@@ -111,7 +120,7 @@ pub async fn resolve(query: &str) -> Result<TrackRef> {
         .arg(query)
         .output()
         .await
-        .context("failed to run yt-dlp (is it installed and on PATH?)")?;
+        .context("could not run yt-dlp (run `crabwave doctor`)")?;
     if !out.status.success() {
         bail!(
             "yt-dlp could not resolve {query:?}: {}",

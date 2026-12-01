@@ -56,11 +56,16 @@ fn assert_near(actual: i64, expected: i64, tolerance: i64) {
 
 #[tokio::test]
 async fn load_seek_pause_and_stop() -> Result<()> {
-    if std::process::Command::new("mpv")
+    if std::process::Command::new(crabwave_mpv::program())
         .arg("--version")
         .output()
         .is_err()
     {
+        // CI sets this so a missing mpv fails loudly instead of skipping.
+        assert!(
+            std::env::var_os("CRABWAVE_REQUIRE_MPV").is_none(),
+            "mpv not installed"
+        );
         eprintln!("skipping: mpv not installed");
         return Ok(());
     }
@@ -68,7 +73,7 @@ async fn load_seek_pause_and_stop() -> Result<()> {
     let wav = dir.join("tone.wav");
     write_wav(&wav, 10)?;
 
-    let (mpv, _events) = Mpv::spawn(&dir.join("mpv.sock"), &["--ao=null"]).await?;
+    let (mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
     assert_eq!(mpv.position_ms().await?, None, "nothing loaded yet");
 
     mpv.load(&wav, 2_000, true).await?;

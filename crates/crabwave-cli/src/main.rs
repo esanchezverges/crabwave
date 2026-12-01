@@ -14,6 +14,8 @@ use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::{Link, Network, Ticket};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod doctor;
+
 /// Listen to a shared music queue with friends, peer to peer.
 #[derive(Parser)]
 #[command(name = "crabwave", version)]
@@ -41,19 +43,29 @@ enum Command {
         #[command(flatten)]
         room: RoomArgs,
     },
+    /// Check that mpv and yt-dlp are installed, and how to install them.
+    Doctor,
 }
 
 #[derive(clap::Args)]
 struct RoomArgs {
-    /// Your display name in the room.
-    #[arg(long, env = "USER", default_value = "anon")]
-    name: String,
+    /// Your display name in the room [default: your OS user name].
+    #[arg(long)]
+    name: Option<String>,
     /// Localhost only: no relays or address lookup (for testing).
     #[arg(long)]
     local: bool,
 }
 
 impl RoomArgs {
+    fn name(&self) -> String {
+        self.name
+            .clone()
+            .or_else(|| std::env::var("USER").ok()) // Unix
+            .or_else(|| std::env::var("USERNAME").ok()) // Windows
+            .unwrap_or_else(|| "anon".into())
+    }
+
     fn network(&self) -> Network {
         if self.local {
             Network::Localhost
@@ -67,9 +79,11 @@ impl RoomArgs {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Play { query } => play(&query.join(" ")).await,
+        Command::Doctor => doctor::run().await,
         Command::Host { room } => {
             eprintln!("opening room…");
-            let (ticket, mut link, handle) = crabwave_net::host(&room.name, room.network()).await?;
+            let (ticket, mut link, handle) =
+                crabwave_net::host(&room.name(), room.network()).await?;
             println!(
                 "room open. share this ticket:\n\n{ticket}\n\nfriends join with: crabwave join <ticket>\n"
             );
@@ -79,7 +93,7 @@ async fn main() -> Result<()> {
         }
         Command::Join { ticket, room } => {
             eprintln!("connecting…");
-            let mut link = crabwave_net::join(&ticket, &room.name, room.network()).await?;
+            let mut link = crabwave_net::join(&ticket, &room.name(), room.network()).await?;
             let result = chat(&mut link).await;
             link.leave().await;
             result
@@ -142,8 +156,7 @@ async fn play(query: &str) -> Result<()> {
     eprintln!("downloading…");
     cache.download(&track).await?;
 
-    let socket = std::env::temp_dir().join(format!("crabwave-mpv-{}.sock", std::process::id()));
-    let (mpv, mut events) = Mpv::spawn(&socket, &[]).await?;
+    let (mpv, mut events) = Mpv::spawn(&[]).await?;
     let load = PlayerCmd::Load {
         track: track.id.clone(),
         position_ms: 0,
