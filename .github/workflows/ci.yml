@@ -30,7 +30,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mpv
       - name: Install mpv (Windows)
         if: runner.os == 'Windows'
-        run: choco install mpv --no-progress -y
+        # choco edits the machine PATH, which later steps don't see; add it explicitly.
+        run: |
+          choco install mpv --no-progress -y
+          "C:\ProgramData\chocolatey\lib\mpvio.install\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Format
         if: runner.os == 'Linux'
