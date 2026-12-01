@@ -29,7 +29,7 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 |---|---|---|
 | `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
 | `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI. | Yes |
-| *(planned)* `crabwave-net` | iroh transport: room tickets, connections, framing. | Yes |
+| `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. | Yes |
 | `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
 | `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to `~/.cache/crabwave`. | Yes |
 
@@ -67,13 +67,14 @@ and slow downloaders. They run in milliseconds.
 
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
-(`cargo test -- --ignored`).
+(`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
+handshake, dedupe, spoofing, leaving, and rogue connections.
 
 ## Milestones
 
 1. ✅ **Local playback:** `crabwave play <url>`: yt-dlp download to cache, mpv IPC adapter
    driving `PlayerCmd`, plus an integration test against headless mpv.
-2. **Two peers, chat:** iroh room ticket, join, framed JSON messages, chat in a plain CLI.
+2. ✅ **Two peers, chat:** iroh room ticket, join, framed JSON messages, chat in a plain CLI.
 3. **Shared queue:** `!add <query>` resolves via yt-dlp, leader orders, everyone prefetches.
 4. **Synced playback:** run `Leader`/`Peer` tick loops for real; `scripts/dev-room.sh`
    to spawn several local peers in tmux.

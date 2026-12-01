@@ -48,12 +48,19 @@ impl Leader {
         &self.state
     }
 
+    pub fn peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.peers.iter()
+    }
+
     pub fn peer_joined(&mut self, peer: PeerId, _now: HostMs) -> Vec<LeaderEffect> {
         self.peers.insert(peer.clone());
-        vec![LeaderEffect::Send {
-            to: peer,
-            msg: Message::Queue(self.state.clone()),
-        }]
+        vec![
+            LeaderEffect::Send {
+                to: peer,
+                msg: Message::Queue(self.state.clone()),
+            },
+            self.roster(),
+        ]
     }
 
     pub fn peer_left(&mut self, peer: &PeerId, now: HostMs) -> Vec<LeaderEffect> {
@@ -62,7 +69,15 @@ impl Leader {
         }
         // The departed peer may have been the last one we were waiting for.
         let changed = self.try_start(now, false);
-        self.publish_if(changed)
+        let mut out = vec![self.roster()];
+        out.extend(self.publish_if(changed));
+        out
+    }
+
+    fn roster(&self) -> LeaderEffect {
+        LeaderEffect::Broadcast(Message::Roster {
+            peers: self.peers.iter().cloned().collect(),
+        })
     }
 
     pub fn handle(&mut self, from: &PeerId, msg: Message, now: HostMs) -> Vec<LeaderEffect> {
@@ -72,7 +87,12 @@ impl Leader {
         let changed = match msg {
             Message::Chat { text, .. } => {
                 // Never trust the sender's claimed `from`.
-                let text = text.chars().take(MAX_CHAT_LEN).collect();
+                // Control chars could inject terminal escape sequences on other peers.
+                let text = text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_CHAT_LEN)
+                    .collect();
                 return vec![LeaderEffect::Broadcast(Message::Chat {
                     from: from.clone(),
                     text,
@@ -110,7 +130,12 @@ impl Leader {
                 let newly_ready = self.ready.entry(track).or_default().insert(from.clone());
                 newly_ready && self.try_start(now, false)
             }
-            Message::Pong { .. } | Message::Queue(_) => false,
+            // Leader-to-peer or handshake messages: never valid from a peer here.
+            Message::Pong { .. }
+            | Message::Queue(_)
+            | Message::Hello { .. }
+            | Message::Welcome { .. }
+            | Message::Roster { .. } => false,
         };
         self.publish_if(changed)
     }
@@ -237,6 +262,34 @@ mod tests {
         l.state().now_playing.as_ref().unwrap().anchor
     }
 
+    fn roster(names: &[&str]) -> LeaderEffect {
+        LeaderEffect::Broadcast(Message::Roster {
+            peers: names.iter().map(|n| peer(n)).collect(),
+        })
+    }
+
+    #[test]
+    fn roster_is_broadcast_on_join_and_leave() {
+        let mut l = Leader::new(peer("host"));
+        let fx = l.peer_joined(peer("ana"), 0);
+        assert_eq!(fx[1], roster(&["ana", "host"]));
+        assert_eq!(l.peer_left(&peer("ana"), 10), vec![roster(&["host"])]);
+        assert!(l.peer_left(&peer("ana"), 20).is_empty(), "already gone");
+    }
+
+    #[test]
+    fn peers_cannot_send_leader_only_messages() {
+        let mut l = Leader::new(peer("host"));
+        let forged = Message::Roster {
+            peers: vec![peer("mallory")],
+        };
+        assert!(l.handle(&peer("host"), forged, 0).is_empty());
+        assert!(
+            l.handle(&peer("host"), Message::Welcome { you: peer("x") }, 0)
+                .is_empty()
+        );
+    }
+
     #[test]
     fn chat_sender_cannot_be_spoofed() {
         let mut l = Leader::new(peer("host"));
@@ -253,6 +306,27 @@ mod tests {
             vec![LeaderEffect::Broadcast(Message::Chat {
                 from: peer("host"),
                 text: "hi".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_control_characters_are_stripped() {
+        let mut l = Leader::new(peer("host"));
+        let text = "hi\u{1b}[2J\n there".to_string();
+        let fx = l.handle(
+            &peer("host"),
+            Message::Chat {
+                from: peer("host"),
+                text,
+            },
+            0,
+        );
+        assert_eq!(
+            fx,
+            vec![LeaderEffect::Broadcast(Message::Chat {
+                from: peer("host"),
+                text: "hi[2J there".into()
             })]
         );
     }

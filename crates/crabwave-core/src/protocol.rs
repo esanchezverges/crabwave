@@ -86,6 +86,18 @@ pub enum Message {
     },
     /// Leader -> peer(s): the authoritative queue.
     Queue(QueueState),
+    /// Joiner -> host, first frame on a connection: the display name it would like.
+    Hello {
+        name: String,
+    },
+    /// Host -> joiner, reply to `hello`: the unique id the host assigned.
+    Welcome {
+        you: PeerId,
+    },
+    /// Leader -> all: who is in the room, sent on every join and leave.
+    Roster {
+        peers: Vec<PeerId>,
+    },
 }
 
 #[cfg(test)]
