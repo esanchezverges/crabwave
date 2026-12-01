@@ -29,7 +29,7 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 |---|---|---|
 | `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
 | `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI. | Yes |
-| `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. | Yes |
+| `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. `Link::connections()` reports each connection as direct/relayed with its RTT. | Yes |
 | `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
 | `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to `~/.cache/crabwave`. | Yes |
 
@@ -57,6 +57,11 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 - **mpv `--ao=null` (tests only)** reports the position minus a fake ~180 ms buffer while
   paused after a seek. Real outputs report it exactly. Don't tune `HOLD_TOLERANCE_MS`
   against `--ao=null` numbers.
+- **Direct vs relayed.** `Link::connections()` reads iroh's *selected* path live: a joiner
+  sees its connection to the host, the host one entry per joined peer. Over the internet a
+  connection usually starts as `Relay` and turns `Direct` once hole-punching succeeds (a few
+  seconds); staying `Relay` means the NATs didn't let it through. The RTT is QUIC's smoothed
+  estimate for that path. Only a test between real networks shows whether punching works.
 
 ## Testing
 
@@ -68,7 +73,7 @@ and slow downloaders. They run in milliseconds.
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
-handshake, dedupe, spoofing, leaving, and rogue connections.
+handshake, dedupe, spoofing, leaving, rogue connections, and connection status (direct, with RTT).
 
 End to end by hand: `scripts/dev-room.sh 2 --silent`, `!add` a track in one pane, and read
 each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one

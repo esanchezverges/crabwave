@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crabwave_core::protocol::{Message, PeerId};
-use crabwave_net::{ALPN, Link, Network, Ticket, host, join};
+use crabwave_net::{ALPN, ConnStatus, Link, Network, Path, Remote, Ticket, host, join};
 use iroh::Endpoint;
 use iroh::endpoint::presets;
 use tokio::time::timeout;
@@ -120,5 +120,64 @@ async fn misbehaving_connections_are_dropped_without_hurting_the_room() -> Resul
     let _ben = join(&ticket, "ben", Network::Localhost).await?;
     expect(&mut ana, "ben joining", roster_of(2)).await?;
     room.shutdown().await;
+    Ok(())
+}
+
+/// Polls `link.connections()` until `ok` holds (iroh selects a path shortly after connecting).
+async fn connections_until(
+    link: &Link,
+    ok: impl Fn(&[ConnStatus]) -> bool,
+) -> Result<Vec<ConnStatus>> {
+    timeout(WAIT, async {
+        loop {
+            let conns = link.connections();
+            if ok(&conns) {
+                return conns;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("{}: {:?}", link.me.0, link.connections()))
+}
+
+fn direct_with_rtt(c: &ConnStatus) -> bool {
+    // An unmeasured path reports QUIC's initial 333 ms estimate; localhost is far below.
+    c.path == Path::Direct && c.rtt.is_some_and(|rtt| rtt < Duration::from_millis(100))
+}
+
+#[tokio::test]
+async fn localhost_connections_are_direct_with_a_measured_rtt() -> Result<()> {
+    let (ticket, mut ana, room) = host("ana", Network::Localhost).await?;
+    assert_eq!(
+        ana.connections(),
+        vec![],
+        "the host's own link is in-memory"
+    );
+
+    let ben = join(&ticket, "ben", Network::Localhost).await?;
+    let cat = join(&ticket, "cat", Network::Localhost).await?;
+    expect(&mut ana, "everyone joining", roster_of(3)).await?;
+
+    for joiner in [&ben, &cat] {
+        let conns = connections_until(joiner, |c| c.len() == 1 && direct_with_rtt(&c[0])).await?;
+        assert_eq!(conns[0].peer, Remote::Host);
+    }
+    let conns = connections_until(&ana, |c| c.len() == 2 && c.iter().all(direct_with_rtt)).await?;
+    let mut peers: Vec<_> = conns.into_iter().map(|c| c.peer).collect();
+    peers.sort_by_key(|p| format!("{p:?}"));
+    assert_eq!(
+        peers,
+        vec![Remote::Peer(peer("ben")), Remote::Peer(peer("cat"))]
+    );
+
+    // Leaving removes the entry on both sides.
+    cat.leave().await;
+    expect(&mut ana, "cat leaving", roster_of(2)).await?;
+    let conns = connections_until(&ana, |c| c.len() == 1).await?;
+    assert_eq!(conns[0].peer, Remote::Peer(peer("ben")));
+
+    room.shutdown().await;
+    connections_until(&ben, |c| c.is_empty()).await?;
     Ok(())
 }

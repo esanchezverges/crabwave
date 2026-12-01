@@ -9,6 +9,7 @@ use tokio::time::timeout;
 
 use crate::frame::{read_frame, write_frame};
 use crate::names::validate_name;
+use crate::status::{Conns, Remote};
 use crate::{ALPN, Link, Network, Ticket, bind};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,6 +40,9 @@ pub async fn join(ticket: &Ticket, name: &str, network: Network) -> Result<Link>
         Some(other) => bail!("unexpected handshake reply: {other:?}"),
     };
 
+    let conns = Conns::default();
+    conns.add(Remote::Host, conn.clone());
+    let task_conns = conns.clone();
     let (to_ui, ui_rx) = mpsc::channel(BUFFER);
     let (ui_tx, mut from_ui) = mpsc::channel::<Message>(BUFFER);
     let task = tokio::spawn(async move {
@@ -62,6 +66,7 @@ pub async fn join(ticket: &Ticket, name: &str, network: Network) -> Result<Link>
             r = reader => r,
         };
         conn.close(0u32.into(), b"bye");
+        task_conns.remove(&conn);
         endpoint.close().await;
     });
 
@@ -70,5 +75,6 @@ pub async fn join(ticket: &Ticket, name: &str, network: Network) -> Result<Link>
         tx: ui_tx,
         rx: ui_rx,
         task: Some(task),
+        conns,
     })
 }
