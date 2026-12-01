@@ -92,8 +92,14 @@ fn render_now_playing(app: &App, f: &mut Frame, area: Rect) {
             Some(Download::Active) => "you're downloading",
             Some(Download::Waiting) | None => "your download is queued",
         };
+        let people = app.people();
+        let ready = people.iter().filter(|p| p.ready == Some(true)).count();
         f.render_widget(
-            Paragraph::new(format!("waiting for everyone's download ({mine})")).dim(),
+            Paragraph::new(format!(
+                "waiting for everyone's download: {ready}/{} ready ({mine})",
+                people.len()
+            ))
+            .dim(),
             bottom,
         );
         return;
@@ -200,18 +206,36 @@ fn render_queue(app: &App, f: &mut Frame, area: Rect) {
 fn render_people(app: &App, f: &mut Frame, area: Rect) {
     let mut lines = Vec::new();
     if !app.is_host {
-        let mut spans = vec![Span::raw("host link: ").dim()];
+        let label = match &app.host {
+            Some(host) => format!("link to host {}: ", show(host)),
+            None => "host link: ".into(),
+        };
+        let mut spans = vec![Span::raw(label).dim()];
         spans.extend(conn_spans(app.host_link()));
         lines.push(Line::from(spans));
     }
     for person in app.people() {
-        let mut spans = vec![Span::styled(
-            format!("{:<12} ", person.name),
-            Style::new().bold().fg(name_color(&person.name)),
-        )];
-        if person.you {
-            spans.push(Span::raw("(you)").dim());
-        } else if app.is_host {
+        // ✓ has the current track downloaded, · doesn't yet; nothing when nothing plays.
+        let mark = match person.ready {
+            Some(true) => Span::styled("✓ ", Style::new().green()),
+            Some(false) => Span::raw("· ").dim(),
+            None => Span::raw("  "),
+        };
+        let mut spans = vec![
+            mark,
+            Span::styled(
+                format!("{:<12} ", person.name),
+                Style::new().bold().fg(name_color(&person.name)),
+            ),
+        ];
+        let tags: Vec<&str> = [(person.you, "you"), (person.host, "host")]
+            .into_iter()
+            .filter_map(|(on, tag)| on.then_some(tag))
+            .collect();
+        if !tags.is_empty() {
+            spans.push(Span::raw(format!("({}) ", tags.join(", "))).dim());
+        }
+        if !person.you && app.is_host {
             spans.extend(conn_spans(person.link.as_ref()));
         }
         lines.push(Line::from(spans));
@@ -333,7 +357,7 @@ mod tests {
             "* in the room: ana, bob, eric",
             "Direct · 2.5 ms",
             "Relay · 84 ms",
-            "(you)",
+            "eric         (you, host)",
             "!add <url or search>",
         ] {
             assert!(
@@ -346,6 +370,7 @@ mod tests {
     #[test]
     fn joiner_sees_its_link_to_the_host() {
         let mut app = App::new(PeerId("ana".into()), "cw1abcdef".into(), false);
+        app.set_host(PeerId("eric".into()));
         app.set_roster(vec![PeerId("ana".into()), PeerId("eric".into())]);
         app.set_connections(vec![ConnStatus {
             peer: Remote::Host,
@@ -357,7 +382,9 @@ mod tests {
         let screen = draw(&app, 100, 24);
         for expected in [
             "you are ana ",
-            "host link: Relay · 40 ms",
+            "link to host eric: Relay · 40 ms",
+            "eric         (host)",
+            "ana          (you)",
             "⏸ Song",
             "0:01 / 1:01 (paused)",
             "Queue (0)",
@@ -380,9 +407,37 @@ mod tests {
         app.set_download(TrackId("Song".into()), Download::Active);
         let screen = draw(&app, 100, 24);
         assert!(
-            screen.contains("waiting for everyone's download (you're downloading)"),
+            screen.contains("waiting for everyone's download: 0/3 ready (you're downloading)"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn people_show_who_has_the_current_track() {
+        let mut app = host_app();
+        app.set_queue(state(Some(("Song", None)), &[]));
+        app.set_readiness(
+            Some(TrackId("Song".into())),
+            vec![PeerId("ana".into()), PeerId("eric".into())],
+        );
+        let screen = draw(&app, 100, 24);
+        for expected in [
+            "2/3 ready",
+            "✓ ana ",
+            "· bob ",
+            "✓ eric         (you, host)",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected:?} missing in\n{screen}"
+            );
+        }
+
+        // Readiness for another track (the queue moved on first) shows nothing yet.
+        app.set_readiness(Some(TrackId("Old".into())), vec![PeerId("bob".into())]);
+        let screen = draw(&app, 100, 24);
+        assert!(screen.contains("0/3 ready"), "{screen}");
+        assert!(!screen.contains('✓'), "{screen}");
     }
 
     #[test]

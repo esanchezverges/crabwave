@@ -101,6 +101,10 @@ struct SimPeer {
     spec: PeerSpec,
     peer: Peer,
     player: FakePlayer,
+    /// Last `Roster` received: (peers, host).
+    roster: Option<(Vec<PeerId>, PeerId)>,
+    /// Last `Readiness` received: (track, ready peers).
+    readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
 }
 
 enum Dest {
@@ -145,6 +149,8 @@ impl Sim {
                 spec,
                 peer: Peer::new(spec.clock_offset),
                 player: FakePlayer::new(spec.playback_rate),
+                roster: None,
+                readiness: None,
             },
         );
         Self {
@@ -168,6 +174,8 @@ impl Sim {
             spec,
             peer: Peer::new(self.t + spec.clock_offset),
             player: FakePlayer::new(spec.playback_rate),
+            roster: None,
+            readiness: None,
         };
         self.peers.insert(peer.clone(), sim_peer);
         let fx = self.leader.peer_joined(peer, self.leader_now());
@@ -230,6 +238,15 @@ impl Sim {
                     let Some(p) = self.peers.get_mut(&to) else {
                         continue;
                     };
+                    match &m.msg {
+                        Message::Roster { peers, host } => {
+                            p.roster = Some((peers.clone(), host.clone()))
+                        }
+                        Message::Readiness { track, ready } => {
+                            p.readiness = Some((track.clone(), ready.clone()))
+                        }
+                        _ => {}
+                    }
                     let fx = p.peer.handle(m.msg, t + p.spec.clock_offset);
                     self.route_peer(&to, fx);
                 }
@@ -327,6 +344,16 @@ impl Sim {
 
     pub fn loaded(&self, name: &str) -> Option<TrackId> {
         self.peers[&id(name)].player.loaded.clone()
+    }
+
+    /// The last roster `name` received: (peers, host).
+    pub fn roster_seen_by(&self, name: &str) -> Option<(Vec<PeerId>, PeerId)> {
+        self.peers[&id(name)].roster.clone()
+    }
+
+    /// The last readiness `name` received: (track, who has it).
+    pub fn readiness_seen_by(&self, name: &str) -> Option<(Option<TrackId>, Vec<PeerId>)> {
+        self.peers[&id(name)].readiness.clone()
     }
 
     pub fn position(&self, name: &str) -> Option<i64> {

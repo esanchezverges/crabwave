@@ -10,6 +10,7 @@
 mod client;
 mod frame;
 mod host;
+mod key;
 mod names;
 mod status;
 mod ticket;
@@ -20,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crabwave_core::protocol::{Message, PeerId};
 use iroh::Endpoint;
-use iroh::endpoint::presets;
+use iroh::endpoint::{ConnectionError, presets};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -29,12 +30,22 @@ use crate::status::Conns;
 pub use client::join;
 pub use frame::{MAX_FRAME, read_frame, write_frame};
 pub use host::{HostHandle, host};
+pub use key::{SecretKey, default_key_path, load_or_create_key, new_key};
 pub use names::{MAX_NAME_CHARS, unique_name, validate_name};
 pub use status::{ConnStatus, Path, Remote};
 pub use ticket::Ticket;
 
-/// QUIC application protocol id. Bump the version on incompatible protocol changes.
-pub const ALPN: &[u8] = b"crabwave/0";
+/// QUIC application protocol id. Bump the version on incompatible protocol changes, and
+/// move the old one to [`OLD_ALPNS`].
+pub const ALPN: &[u8] = b"crabwave/1";
+/// Protocols of older releases. The host still accepts them, only to close the connection
+/// with [`VERSION_MISMATCH`] instead of failing the TLS handshake without a word.
+pub const OLD_ALPNS: &[&[u8]] = &[b"crabwave/0"];
+/// Close reason for a joiner speaking an older protocol.
+pub const VERSION_MISMATCH: &str =
+    "incompatible crabwave version: this room needs crabwave 0.2 or newer, please upgrade";
+/// Close reason when the room already has [`MAX_PEERS`](crabwave_core::protocol::MAX_PEERS) people.
+pub const ROOM_FULL: &str = "the room is full";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -75,7 +86,22 @@ impl Link {
     }
 }
 
-pub(crate) async fn bind(network: Network, accept: bool) -> Result<Endpoint> {
+/// The reason the other side gave for closing `conn`, if it closed it on purpose.
+pub(crate) fn close_reason(err: &ConnectionError) -> Option<String> {
+    match err {
+        ConnectionError::ApplicationClosed(close) => Some(
+            crabwave_core::protocol::sanitize_display(&String::from_utf8_lossy(&close.reason), 200),
+        ),
+        _ => None,
+    }
+}
+
+/// `key` fixes the endpoint id (and so the ticket); `None` picks a random one.
+pub(crate) async fn bind(
+    network: Network,
+    accept: bool,
+    key: Option<SecretKey>,
+) -> Result<Endpoint> {
     let builder = match network {
         Network::Internet => Endpoint::builder(presets::N0),
         Network::Localhost => {
@@ -83,8 +109,13 @@ pub(crate) async fn bind(network: Network, accept: bool) -> Result<Endpoint> {
             Endpoint::builder(presets::Minimal).bind_addr(localhost)?
         }
     };
+    let builder = match key {
+        Some(key) => builder.secret_key(key),
+        None => builder,
+    };
     let builder = if accept {
-        builder.alpns(vec![ALPN.to_vec()])
+        let alpns = std::iter::once(ALPN).chain(OLD_ALPNS.iter().copied());
+        builder.alpns(alpns.map(<[u8]>::to_vec).collect())
     } else {
         builder
     };

@@ -89,6 +89,10 @@ pub struct Playing<'a> {
 pub struct Person {
     pub name: String,
     pub you: bool,
+    /// Hosts the room.
+    pub host: bool,
+    /// Has the current track downloaded. `None` when nothing is current.
+    pub ready: Option<bool>,
     pub link: Option<ConnStatus>,
 }
 
@@ -99,6 +103,10 @@ pub struct App {
     pub is_host: bool,
     pub queue: QueueState,
     pub roster: Vec<PeerId>,
+    /// Who hosts the room, from the roster.
+    pub host: Option<PeerId>,
+    /// Who has which track, from the leader: (track, ready peers).
+    pub readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
     pub conns: Vec<ConnStatus>,
     /// What the local player last reported.
     pub position_ms: Option<i64>,
@@ -119,12 +127,15 @@ pub struct App {
 
 impl App {
     pub fn new(me: PeerId, ticket: String, is_host: bool) -> Self {
+        let host = is_host.then(|| me.clone());
         Self {
             me,
             ticket,
             is_host,
             queue: QueueState::default(),
             roster: Vec::new(),
+            host,
+            readiness: None,
             conns: Vec::new(),
             position_ms: None,
             downloads: HashMap::new(),
@@ -165,6 +176,23 @@ impl App {
             }
         }
         self.roster = peers;
+    }
+
+    pub fn set_host(&mut self, host: PeerId) {
+        self.host = Some(host);
+    }
+
+    pub fn set_readiness(&mut self, track: Option<TrackId>, ready: Vec<PeerId>) {
+        self.readiness = Some((track, ready));
+    }
+
+    /// Who has the current track, if the leader said so for that track.
+    pub fn ready_for_current(&self) -> Option<&[PeerId]> {
+        let current = &self.queue.now_playing.as_ref()?.item.track.id;
+        match &self.readiness {
+            Some((Some(track), ready)) if track == current => Some(ready),
+            _ => None,
+        }
     }
 
     pub fn chat(&mut self, from: &PeerId, text: &str) {
@@ -390,11 +418,15 @@ impl App {
         } else {
             &self.roster
         };
+        let current = self.queue.now_playing.is_some();
+        let ready = self.ready_for_current().unwrap_or(&[]);
         roster
             .iter()
             .map(|id| Person {
                 name: show(id),
                 you: *id == self.me,
+                host: self.host.as_ref() == Some(id),
+                ready: current.then(|| ready.contains(id)),
                 link: self
                     .conns
                     .iter()

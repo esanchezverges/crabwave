@@ -43,7 +43,7 @@ mod tests {
 
     #[tokio::test]
     async fn tickets_roundtrip() {
-        let endpoint = bind(Network::Localhost, true).await.unwrap();
+        let endpoint = bind(Network::Localhost, true, None).await.unwrap();
         let ticket = Ticket(endpoint.addr());
         let text = ticket.to_string();
         assert!(text.starts_with("cw1"));

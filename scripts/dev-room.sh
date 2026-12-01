@@ -36,7 +36,8 @@ if [ "$silent" = 1 ]; then
 fi
 
 # Separate caches: peers on one machine would otherwise download into the same files.
-peer() { echo "PATH='$path' XDG_CACHE_HOME='$work/$1' '$bin' $2 --name $1 --local $plain; read -r -p 'press enter to close'"; }
+# Separate config dirs too, so the dev host doesn't use (or create) your real host key.
+peer() { echo "PATH='$path' XDG_CACHE_HOME='$work/$1' XDG_CONFIG_HOME='$work/$1-config' '$bin' $2 --name $1 --local $plain; read -r -p 'press enter to close'"; }
 
 tmux kill-session -t "$session" 2>/dev/null || true
 tmux new-session -d -s "$session" -x 200 -y 50 "$(peer host host)"

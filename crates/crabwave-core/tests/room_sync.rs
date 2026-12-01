@@ -237,3 +237,106 @@ fn a_member_cannot_grow_the_queue_past_a_frame() {
     assert!(len <= MAX_FRAME, "{len} bytes");
     assert!(sim.position("ben").unwrap() > 0, "room keeps playing");
 }
+
+fn ids(names: &[&str]) -> Vec<PeerId> {
+    names.iter().map(|n| PeerId((*n).into())).collect()
+}
+
+#[test]
+fn everyone_sees_who_hosts_the_room() {
+    let mut sim = room();
+    sim.run_for(200);
+    for name in ["host", "ana", "ben"] {
+        assert_eq!(
+            sim.roster_seen_by(name),
+            Some((ids(&["ana", "ben", "host"]), PeerId("host".into()))),
+            "{name}"
+        );
+    }
+    sim.leave("ana");
+    sim.run_for(200);
+    assert_eq!(
+        sim.roster_seen_by("ben"),
+        Some((ids(&["ben", "host"]), PeerId("host".into())))
+    );
+}
+
+#[test]
+fn everyone_sees_downloads_finish_while_waiting_to_start() {
+    // Downloads: host 2 s, ana 3 s, ben 5 s.
+    let mut sim = room();
+    add(&mut sim, "ana", "song", 60_000);
+    sim.run_for(200);
+    assert_eq!(sim.readiness_seen_by("ben"), Some((tid("song"), vec![])));
+
+    sim.run_for(2_200);
+    assert_eq!(
+        sim.readiness_seen_by("ben"),
+        Some((tid("song"), ids(&["host"])))
+    );
+    sim.run_for(1_000);
+    for name in ["host", "ana", "ben"] {
+        assert_eq!(
+            sim.readiness_seen_by(name),
+            Some((tid("song"), ids(&["ana", "host"]))),
+            "{name}"
+        );
+    }
+    assert_eq!(sim.queue().now_playing.as_ref().unwrap().anchor, None);
+
+    sim.run_for(2_000);
+    assert_eq!(
+        sim.readiness_seen_by("ana"),
+        Some((tid("song"), ids(&["ana", "ben", "host"])))
+    );
+    assert!(sim.queue().now_playing.as_ref().unwrap().anchor.is_some());
+}
+
+#[test]
+fn late_joiner_sees_readiness_and_is_added_once_downloaded() {
+    let mut sim = room();
+    add(&mut sim, "host", "song", 60_000);
+    sim.run_for(8_000);
+    sim.join(
+        "cat",
+        PeerSpec {
+            latency_ms: 30,
+            download_ms: 1_500,
+            ..Default::default()
+        },
+    );
+    sim.run_for(200);
+    assert_eq!(
+        sim.readiness_seen_by("cat"),
+        Some((tid("song"), ids(&["ana", "ben", "host"])))
+    );
+    sim.run_for(2_000);
+    assert_eq!(
+        sim.readiness_seen_by("host"),
+        Some((tid("song"), ids(&["ana", "ben", "cat", "host"])))
+    );
+}
+
+#[test]
+fn readiness_follows_the_queue_and_departures() {
+    let mut sim = room();
+    add(&mut sim, "host", "a", 60_000);
+    add(&mut sim, "host", "b", 60_000);
+    sim.run_for(12_000);
+    // Everyone prefetched "b", so it is fully ready the moment it becomes current.
+    sim.send("host", Message::Skip);
+    sim.run_for(300);
+    assert_eq!(
+        sim.readiness_seen_by("ben"),
+        Some((tid("b"), ids(&["ana", "ben", "host"])))
+    );
+    sim.leave("ana");
+    sim.run_for(300);
+    assert_eq!(
+        sim.readiness_seen_by("ben"),
+        Some((tid("b"), ids(&["ben", "host"])))
+    );
+    sim.send("host", Message::Skip);
+    sim.run_for(300);
+    assert_eq!(sim.readiness_seen_by("ben"), Some((None, vec![])));
+}

@@ -27,9 +27,12 @@ pub enum LeaderEffect {
 
 #[derive(Debug)]
 pub struct Leader {
+    /// The room creator, also listed in `peers`.
+    host: PeerId,
     peers: BTreeSet<PeerId>,
     state: QueueState,
-    /// Who has which queued track. Only holds ids that are in the queue.
+    /// Who has which queued track. Only holds ids that are in the queue, and peers that
+    /// are in the room.
     ready: HashMap<TrackId, HashSet<PeerId>>,
     /// Host time at which the current track became current.
     current_since: HostMs,
@@ -39,7 +42,8 @@ impl Leader {
     /// `host` is the leader's own peer, which also plays music.
     pub fn new(host: PeerId) -> Self {
         Self {
-            peers: BTreeSet::from([host]),
+            peers: BTreeSet::from([host.clone()]),
+            host,
             state: QueueState::default(),
             ready: HashMap::new(),
             current_since: 0,
@@ -54,38 +58,85 @@ impl Leader {
         self.peers.iter()
     }
 
+    /// The network layer keeps the room at [`MAX_PEERS`](crate::protocol::MAX_PEERS).
     pub fn peer_joined(&mut self, peer: PeerId, _now: HostMs) -> Vec<LeaderEffect> {
         self.peers.insert(peer.clone());
         vec![
             LeaderEffect::Send {
-                to: peer,
+                to: peer.clone(),
                 msg: Message::Queue(self.state.clone()),
+            },
+            // A newcomer has nothing yet, so the set itself did not change.
+            LeaderEffect::Send {
+                to: peer,
+                msg: self.readiness(),
             },
             self.roster(),
         ]
     }
 
     pub fn peer_left(&mut self, peer: &PeerId, now: HostMs) -> Vec<LeaderEffect> {
-        if !self.peers.remove(peer) {
+        if !self.peers.contains(peer) {
             return vec![];
         }
-        // The departed peer may have been the last one we were waiting for.
-        let changed = self.try_start(now, false);
-        let mut out = vec![self.roster()];
-        out.extend(self.publish_if(changed));
-        out
+        self.tracking_readiness(|l| {
+            l.peers.remove(peer);
+            // A peer rejoining under the same name has to download again.
+            for set in l.ready.values_mut() {
+                set.remove(peer);
+            }
+            // The departed peer may have been the last one we were waiting for.
+            let changed = l.try_start(now, false);
+            let mut out = vec![l.roster()];
+            out.extend(l.publish_if(changed));
+            out
+        })
     }
 
     fn roster(&self) -> LeaderEffect {
         LeaderEffect::Broadcast(Message::Roster {
             peers: self.peers.iter().cloned().collect(),
+            host: self.host.clone(),
         })
+    }
+
+    /// Who in the room has the current track.
+    fn readiness(&self) -> Message {
+        let track = self.state.now_playing.as_ref().map(|np| &np.item.track.id);
+        let set = track.and_then(|id| self.ready.get(id));
+        Message::Readiness {
+            track: track.cloned(),
+            ready: self
+                .peers
+                .iter()
+                .filter(|p| set.is_some_and(|s| s.contains(*p)))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Runs `f`, then broadcasts the readiness of the current track if it changed.
+    fn tracking_readiness(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Vec<LeaderEffect>,
+    ) -> Vec<LeaderEffect> {
+        let before = self.readiness();
+        let mut out = f(self);
+        let after = self.readiness();
+        if after != before {
+            out.push(LeaderEffect::Broadcast(after));
+        }
+        out
     }
 
     pub fn handle(&mut self, from: &PeerId, msg: Message, now: HostMs) -> Vec<LeaderEffect> {
         if !self.peers.contains(from) {
             return vec![];
         }
+        self.tracking_readiness(|l| l.apply(from, msg, now))
+    }
+
+    fn apply(&mut self, from: &PeerId, msg: Message, now: HostMs) -> Vec<LeaderEffect> {
         let changed = match msg {
             Message::Chat { text, .. } => {
                 // Never trust the sender's claimed `from`. Control chars could inject
@@ -144,13 +195,18 @@ impl Leader {
             | Message::Queue(_)
             | Message::Hello { .. }
             | Message::Welcome { .. }
-            | Message::Roster { .. } => false,
+            | Message::Roster { .. }
+            | Message::Readiness { .. } => false,
         };
         self.publish_if(changed)
     }
 
     /// Call regularly (e.g. every 50 ms): handles ready timeouts and track ends.
     pub fn tick(&mut self, now: HostMs) -> Vec<LeaderEffect> {
+        self.tracking_readiness(|l| l.tick_inner(now))
+    }
+
+    fn tick_inner(&mut self, now: HostMs) -> Vec<LeaderEffect> {
         let Some(np) = &self.state.now_playing else {
             return vec![];
         };
@@ -290,16 +346,127 @@ mod tests {
     fn roster(names: &[&str]) -> LeaderEffect {
         LeaderEffect::Broadcast(Message::Roster {
             peers: names.iter().map(|n| peer(n)).collect(),
+            host: peer("host"),
         })
     }
 
+    fn readiness(track: Option<&str>, names: &[&str]) -> Message {
+        Message::Readiness {
+            track: track.map(|t| TrackId(t.into())),
+            ready: names.iter().map(|n| peer(n)).collect(),
+        }
+    }
+
+    /// The readiness broadcasts among `fx`.
+    fn readiness_sent(fx: &[LeaderEffect]) -> Vec<Message> {
+        fx.iter()
+            .filter_map(|e| match e {
+                LeaderEffect::Broadcast(m @ Message::Readiness { .. }) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn roster_is_broadcast_on_join_and_leave() {
+    fn roster_is_broadcast_on_join_and_leave_and_names_the_host() {
         let mut l = Leader::new(peer("host"));
         let fx = l.peer_joined(peer("ana"), 0);
-        assert_eq!(fx[1], roster(&["ana", "host"]));
+        assert_eq!(fx[2], roster(&["ana", "host"]));
         assert_eq!(l.peer_left(&peer("ana"), 10), vec![roster(&["host"])]);
         assert!(l.peer_left(&peer("ana"), 20).is_empty(), "already gone");
+    }
+
+    #[test]
+    fn joiners_get_the_current_readiness() {
+        let mut l = Leader::new(peer("host"));
+        l.handle(&peer("host"), add("t"), 0);
+        l.handle(&peer("host"), ready("t"), 0);
+        let fx = l.peer_joined(peer("ana"), 10);
+        assert_eq!(
+            fx[1],
+            LeaderEffect::Send {
+                to: peer("ana"),
+                msg: readiness(Some("t"), &["host"]),
+            }
+        );
+        assert!(readiness_sent(&fx).is_empty(), "nobody else needs it");
+    }
+
+    #[test]
+    fn readiness_is_broadcast_when_the_current_track_set_changes() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        l.peer_joined(peer("bob"), 0);
+        let fx = l.handle(&peer("host"), add("a"), 0);
+        assert_eq!(readiness_sent(&fx), [readiness(Some("a"), &[])]);
+        l.handle(&peer("host"), add("b"), 0);
+
+        let fx = l.handle(&peer("bob"), ready("a"), 10);
+        assert_eq!(readiness_sent(&fx), [readiness(Some("a"), &["bob"])]);
+        assert!(readiness_sent(&l.handle(&peer("bob"), ready("a"), 20)).is_empty());
+        // Ready for an upcoming track doesn't change the current track's set...
+        assert!(readiness_sent(&l.handle(&peer("ana"), ready("b"), 30)).is_empty());
+        // ...but it shows once that track is current.
+        let fx = l.handle(&peer("host"), Message::Skip, 40);
+        assert_eq!(readiness_sent(&fx), [readiness(Some("b"), &["ana"])]);
+        // The queue goes out first, then the readiness.
+        assert!(matches!(fx[0], LeaderEffect::Broadcast(Message::Queue(_))));
+
+        let fx = l.peer_left(&peer("ana"), 50);
+        assert_eq!(readiness_sent(&fx), [readiness(Some("b"), &[])]);
+        let fx = l.handle(&peer("host"), Message::Skip, 60);
+        assert_eq!(readiness_sent(&fx), [readiness(None, &[])]);
+    }
+
+    #[test]
+    fn readiness_is_kept_once_the_track_plays() {
+        let mut l = Leader::new(peer("host"));
+        l.handle(&peer("host"), add("t"), 0);
+        l.handle(&peer("host"), ready("t"), 0);
+        assert!(anchor(&l).is_some());
+        let fx = l.peer_joined(peer("late"), 100);
+        assert_eq!(
+            fx[1],
+            LeaderEffect::Send {
+                to: peer("late"),
+                msg: readiness(Some("t"), &["host"]),
+            }
+        );
+        let fx = l.handle(&peer("late"), ready("t"), 3_000);
+        assert_eq!(
+            readiness_sent(&fx),
+            [readiness(Some("t"), &["host", "late"])]
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, LeaderEffect::Broadcast(Message::Queue(_))))
+        );
+    }
+
+    #[test]
+    fn a_peer_rejoining_under_the_same_name_is_not_ready() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        l.peer_joined(peer("bob"), 0);
+        l.handle(&peer("host"), add("t"), 0);
+        l.handle(&peer("ana"), ready("t"), 0);
+        l.peer_left(&peer("ana"), 10);
+        l.peer_joined(peer("ana"), 20);
+        l.handle(&peer("host"), ready("t"), 30);
+        l.handle(&peer("bob"), ready("t"), 30);
+        assert_eq!(anchor(&l), None, "still waiting for the new ana");
+        l.handle(&peer("ana"), ready("t"), 40);
+        assert!(anchor(&l).is_some());
+    }
+
+    #[test]
+    fn peers_cannot_forge_readiness() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        l.handle(&peer("host"), add("t"), 0);
+        let forged = readiness(Some("t"), &["ana", "host"]);
+        assert!(l.handle(&peer("ana"), forged, 10).is_empty());
+        assert_eq!(anchor(&l), None);
     }
 
     #[test]
@@ -307,6 +474,7 @@ mod tests {
         let mut l = Leader::new(peer("host"));
         let forged = Message::Roster {
             peers: vec![peer("mallory")],
+            host: peer("mallory"),
         };
         assert!(l.handle(&peer("host"), forged, 0).is_empty());
         assert!(

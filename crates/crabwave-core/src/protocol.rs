@@ -18,6 +18,9 @@ pub const MAX_TRACK_ID: usize = 64;
 pub const MAX_URL: usize = 512;
 /// [`TrackRef::title`]: truncated to this many characters.
 pub const MAX_TITLE_CHARS: usize = 100;
+/// People in a room, the host included. The host turns away joiners beyond this, so a
+/// [`Message::Roster`] or [`Message::Readiness`] always fits in a frame (checked by a test).
+pub const MAX_PEERS: usize = 64;
 
 /// Characters that must never reach a terminal from another peer: control characters
 /// (escape sequences, newlines) and invisible formatting characters (bidi overrides,
@@ -145,9 +148,17 @@ pub enum Message {
     Welcome {
         you: PeerId,
     },
-    /// Leader -> all: who is in the room, sent on every join and leave.
+    /// Leader -> all: who is in the room (sorted) and which of them hosts it. Sent on every
+    /// join and leave.
     Roster {
         peers: Vec<PeerId>,
+        host: PeerId,
+    },
+    /// Leader -> all: who has the current track downloaded (sorted). Sent on join and
+    /// whenever that set or the current track changes; `track` is `None` when nothing plays.
+    Readiness {
+        track: Option<TrackId>,
+        ready: Vec<PeerId>,
     },
 }
 
@@ -211,6 +222,25 @@ mod tests {
         });
         let len = serde_json::to_vec(&msg).unwrap().len();
         assert!(len <= MAX_FRAME, "{len} bytes");
+    }
+
+    #[test]
+    fn worst_case_full_room_fits_in_a_frame() {
+        let name = |i: usize| PeerId(format!("{}\"-{i}", "🦀".repeat(31)));
+        let peers: Vec<PeerId> = (0..MAX_PEERS).map(name).collect();
+        for msg in [
+            Message::Roster {
+                peers: peers.clone(),
+                host: name(0),
+            },
+            Message::Readiness {
+                track: Some(TrackId("\"".repeat(MAX_TRACK_ID))),
+                ready: peers,
+            },
+        ] {
+            let len = serde_json::to_vec(&msg).unwrap().len();
+            assert!(len <= MAX_FRAME, "{len} bytes");
+        }
     }
 
     #[test]

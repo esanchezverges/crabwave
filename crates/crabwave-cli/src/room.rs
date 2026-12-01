@@ -162,8 +162,13 @@ async fn session(
             }
             msg = link.rx.recv() => match msg {
                 None => bail!("disconnected from the room"),
-                Some(Message::Roster { peers }) => {
+                Some(Message::Roster { peers, host }) => {
+                    app.set_host(host);
                     app.set_roster(peers);
+                    vec![]
+                }
+                Some(Message::Readiness { track, ready }) => {
+                    app.set_readiness(track, ready);
                     vec![]
                 }
                 Some(msg) => {
