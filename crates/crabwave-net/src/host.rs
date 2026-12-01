@@ -117,12 +117,12 @@ pub async fn host(
         }
     });
     // The leader never waits on anyone, but the host's own screen must never be dropped
-    // for being slow (that would close the room): its outbox is unbounded, and a task
-    // feeds it to the UI in order, waiting as long as the UI needs.
-    let (local_out, mut local_rx) = mpsc::unbounded_channel();
+    // for being slow (that would close the room): it gets a [`LocalOutbox`], fed to the UI
+    // in order by a task that waits as long as the UI needs.
+    let (local_out, local_rx) = LocalOutbox::new();
     let (to_ui, ui_rx) = mpsc::channel(PEER_BUFFER);
     tokio::spawn(async move {
-        while let Some(msg) = local_rx.recv().await {
+        while let Some(msg) = local_rx.next().await {
             if to_ui.send(msg).await.is_err() {
                 break;
             }
@@ -169,8 +169,87 @@ fn room_ticket(mut addr: EndpointAddr, network: Network, secret: RoomSecret) -> 
     Ticket { addr, secret }
 }
 
+/// Messages waiting for the host's own UI beyond these are dropped, oldest first.
+/// State messages don't count: only the latest of each kind waits (see [`LocalOutbox`]).
+const LOCAL_EVENTS: usize = 4 * PEER_BUFFER;
+
+/// The host's own outbox: never full, never "too slow", and still bounded. Queue, roster
+/// and readiness messages are state: a newer one replaces one still waiting, so a flood of
+/// changes can't pile up full queues while the UI is busy. Other messages (chat, pongs,
+/// notices) keep their order, at most [`LOCAL_EVENTS`] of them.
+struct LocalOutbox(Arc<LocalShared>);
+
+/// Reading end of a [`LocalOutbox`]; ends once the outbox is dropped and drained.
+struct LocalInbox(Arc<LocalShared>);
+
+#[derive(Default)]
+struct LocalShared {
+    pending: std::sync::Mutex<(std::collections::VecDeque<Message>, bool)>,
+    ready: tokio::sync::Notify,
+}
+
+impl LocalOutbox {
+    fn new() -> (Self, LocalInbox) {
+        let shared = Arc::new(LocalShared::default());
+        (Self(shared.clone()), LocalInbox(shared))
+    }
+
+    fn send(&self, msg: Message) {
+        let kind = |m: &Message| match m {
+            Message::Queue(_) => Some(0),
+            Message::Roster { .. } => Some(1),
+            Message::Readiness { .. } => Some(2),
+            _ => None,
+        };
+        let mut guard = self.0.pending.lock().unwrap();
+        let pending = &mut guard.0;
+        match kind(&msg) {
+            Some(k) => pending.retain(|m| kind(m) != Some(k)),
+            None => {
+                if pending.iter().filter(|m| kind(m).is_none()).count() >= LOCAL_EVENTS
+                    && let Some(i) = pending.iter().position(|m| kind(m).is_none())
+                {
+                    pending.remove(i);
+                }
+            }
+        }
+        pending.push_back(msg);
+        drop(guard);
+        self.0.ready.notify_one();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.pending.lock().unwrap().0.len()
+    }
+}
+
+impl Drop for LocalOutbox {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().1 = true;
+        self.0.ready.notify_one();
+    }
+}
+
+impl LocalInbox {
+    async fn next(&self) -> Option<Message> {
+        loop {
+            {
+                let mut guard = self.0.pending.lock().unwrap();
+                if let Some(msg) = guard.0.pop_front() {
+                    return Some(msg);
+                }
+                if guard.1 {
+                    return None;
+                }
+            }
+            self.0.ready.notified().await;
+        }
+    }
+}
+
 enum Outbox {
-    Local(mpsc::UnboundedSender<Message>),
+    Local(LocalOutbox),
     Remote {
         tx: mpsc::Sender<Message>,
         remote: EndpointId,
@@ -190,7 +269,7 @@ struct Room {
 }
 
 impl Room {
-    fn new(host: PeerId, local: mpsc::UnboundedSender<Message>) -> Self {
+    fn new(host: PeerId, local: LocalOutbox) -> Self {
         let member = Member {
             name: host.clone(),
             out: Outbox::Local(local),
@@ -304,8 +383,8 @@ impl Room {
                     continue;
                 };
                 let delivered = match &member.out {
-                    Outbox::Local(tx) => {
-                        let _ = tx.send(msg.clone()); // never "too slow"
+                    Outbox::Local(local) => {
+                        local.send(msg.clone()); // never "too slow"
                         true
                     }
                     Outbox::Remote { tx, .. } => tx.try_send(msg.clone()).is_ok(),
@@ -502,9 +581,14 @@ mod tests {
         (assigned.try_recv().unwrap(), rx)
     }
 
-    fn room() -> (Room, mpsc::UnboundedReceiver<Message>) {
-        let (local, local_rx) = mpsc::unbounded_channel();
+    fn room() -> (Room, LocalInbox) {
+        let (local, local_rx) = LocalOutbox::new();
         (Room::new(peer("host"), local), local_rx)
+    }
+
+    /// Everything waiting for the host's UI, without waiting.
+    fn drain(inbox: &LocalInbox) -> Vec<Message> {
+        std::mem::take(&mut inbox.0.pending.lock().unwrap().0).into()
     }
 
     fn names(room: &Room) -> Vec<PeerId> {
@@ -566,7 +650,7 @@ mod tests {
 
     #[test]
     fn the_hosts_own_link_is_never_dropped_for_being_slow() {
-        let (mut room, mut local_rx) = room(); // the host's UI doesn't read for a while
+        let (mut room, local_rx) = room(); // the host's UI doesn't read for a while
         let (_, _ana_rx) = join(&mut room, 1, device(), "ana", 64);
         for i in 0..3 * PEER_BUFFER {
             let fx = room.msg(LOCAL, Message::Ping { sent_at: i as i64 });
@@ -574,14 +658,79 @@ mod tests {
         }
         assert_eq!(names(&room), [peer("ana"), peer("host")]);
         assert!(room.members.contains_key(&LOCAL));
-        let mut pongs = Vec::new();
-        while let Ok(msg) = local_rx.try_recv() {
-            if let Message::Pong { sent_at, .. } = msg {
-                pongs.push(sent_at);
-            }
-        }
+        let pongs: Vec<i64> = drain(&local_rx)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Pong { sent_at, .. } => Some(sent_at),
+                _ => None,
+            })
+            .collect();
         let expected: Vec<i64> = (0..3 * PEER_BUFFER as i64).collect();
         assert_eq!(pongs, expected, "every pong kept, in order");
+    }
+
+    #[test]
+    fn the_hosts_own_outbox_keeps_only_the_latest_state() {
+        use crabwave_core::protocol::QueueState;
+        let (local, inbox) = LocalOutbox::new(); // the host's UI doesn't read for a while
+        let queue = |v: u64| {
+            Message::Queue(QueueState {
+                version: v,
+                ..Default::default()
+            })
+        };
+        let roster = |n: usize| Message::Roster {
+            peers: vec![peer(&format!("p{n}"))],
+            host: peer("host"),
+        };
+        local.send(Message::Pause); // stands for any non-state message
+        for i in 0..3 * PEER_BUFFER {
+            local.send(queue(i as u64));
+            local.send(roster(i));
+            local.send(Message::Readiness {
+                track: None,
+                ready: vec![],
+            });
+        }
+        local.send(Message::Resume);
+        assert_eq!(local.len(), 5);
+        let got = drain(&inbox);
+        assert_eq!(got[0], Message::Pause);
+        assert!(
+            got.contains(&queue(3 * PEER_BUFFER as u64 - 1)),
+            "latest queue kept"
+        );
+        assert!(
+            got.contains(&roster(3 * PEER_BUFFER - 1)),
+            "latest roster kept"
+        );
+        assert_eq!(got[4], Message::Resume);
+
+        // Other messages keep their order, bounded: the oldest go first.
+        for i in 0..LOCAL_EVENTS + 10 {
+            local.send(Message::Pong {
+                sent_at: i as i64,
+                host_time: 0,
+            });
+        }
+        let got = drain(&inbox);
+        assert_eq!(got.len(), LOCAL_EVENTS);
+        assert_eq!(
+            got[0],
+            Message::Pong {
+                sent_at: 10,
+                host_time: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hosts_inbox_ends_after_the_room() {
+        let (local, inbox) = LocalOutbox::new();
+        local.send(Message::Pause);
+        drop(local);
+        assert_eq!(inbox.next().await, Some(Message::Pause));
+        assert_eq!(inbox.next().await, None);
     }
 
     #[test]

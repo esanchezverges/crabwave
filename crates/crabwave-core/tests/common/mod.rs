@@ -13,6 +13,9 @@ use crabwave_core::player::PlayerCmd;
 use crabwave_core::protocol::{Message, PeerId, QueueState, TrackId, TrackRef};
 
 pub const STEP_MS: i64 = 10;
+/// Like crabwave-net: a peer with this many messages waiting to be sent is dropped as too
+/// slow.
+pub const SLOW_PEER_OUTBOX: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeerSpec {
@@ -26,6 +29,9 @@ pub struct PeerSpec {
     /// The audio device's latency: sound reaches the ear this long after the player
     /// decodes it (see [`Sim::heard`]). Not known to the peer unless the test tells it.
     pub output_latency_ms: i64,
+    /// The leader's link to this peer, in bytes per ms (1 = 1 kB/s); `None` = unlimited.
+    /// Messages are sent one after another, so a slow link builds up an outbox.
+    pub bandwidth: Option<i64>,
 }
 
 impl Default for PeerSpec {
@@ -36,6 +42,7 @@ impl Default for PeerSpec {
             download_ms: 1_000,
             playback_rate: 1.0,
             output_latency_ms: 0,
+            bandwidth: None,
         }
     }
 }
@@ -119,6 +126,10 @@ struct SimPeer {
     roster: Option<(Vec<PeerId>, PeerId)>,
     /// Last `Readiness` received: (track, ready peers).
     readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
+    /// When the leader's link to this peer is free to send the next message.
+    link_free_at: i64,
+    /// Most messages ever waiting to be sent to this peer.
+    max_outbox: usize,
 }
 
 impl SimPeer {
@@ -134,6 +145,8 @@ impl SimPeer {
             max_active: 0,
             roster: None,
             readiness: None,
+            link_free_at: 0,
+            max_outbox: 0,
         }
     }
 }
@@ -152,6 +165,8 @@ enum Dest {
 
 struct InFlight {
     at: i64,
+    /// When it has left the sender (≤ `at`): before that it is in the sender's outbox.
+    sent: i64,
     dest: Dest,
     msg: Message,
 }
@@ -174,6 +189,8 @@ pub struct Sim {
     notices: Vec<(PeerId, String)>,
     /// Peers the leader disconnected (kicked), in order.
     pub disconnected: Vec<PeerId>,
+    /// Peers dropped because their outbox overflowed ([`SLOW_PEER_OUTBOX`]).
+    pub too_slow: Vec<PeerId>,
 }
 
 fn id(name: &str) -> PeerId {
@@ -202,6 +219,7 @@ impl Sim {
             notices: Vec::new(),
             disconnected: Vec::new(),
             warnings: Vec::new(),
+            too_slow: Vec::new(),
         }
     }
 
@@ -230,6 +248,7 @@ impl Sim {
         let at = self.t + self.peers[&from].spec.latency_ms;
         self.in_flight.push(InFlight {
             at,
+            sent: self.t,
             dest: Dest::Leader { from },
             msg,
         });
@@ -375,14 +394,7 @@ impl Sim {
                     if self.closing.iter().any(|(_, c)| *c == to) {
                         continue;
                     }
-                    if let Some(p) = self.peers.get(&to) {
-                        let at = self.t + p.spec.latency_ms;
-                        self.in_flight.push(InFlight {
-                            at,
-                            dest: Dest::Peer(to),
-                            msg,
-                        });
-                    }
+                    self.deliver(to, msg);
                 }
                 // The network closes the connection once what is queued is sent: messages
                 // already in flight still arrive, nothing after.
@@ -398,20 +410,59 @@ impl Sim {
                     self.disconnected.push(peer);
                 }
                 LeaderEffect::Broadcast(msg) => {
-                    for (to, p) in &self.peers {
-                        if self.closing.iter().any(|(_, c)| c == to) {
-                            continue;
-                        }
-                        let at = self.t + p.spec.latency_ms;
-                        self.in_flight.push(InFlight {
-                            at,
-                            dest: Dest::Peer(to.clone()),
-                            msg: msg.clone(),
-                        });
+                    let to: Vec<PeerId> = self
+                        .peers
+                        .keys()
+                        .filter(|p| !self.closing.iter().any(|(_, c)| c == *p))
+                        .cloned()
+                        .collect();
+                    for peer in to {
+                        self.deliver(peer, msg.clone());
                     }
                 }
             }
         }
+    }
+
+    /// Queues `msg` from the leader to `to`, through its link's bandwidth and latency. A
+    /// peer whose outbox overflows is dropped, as crabwave-net does.
+    fn deliver(&mut self, to: PeerId, msg: Message) {
+        let t = self.t;
+        let Some(p) = self.peers.get_mut(&to) else {
+            return;
+        };
+        let sent = match p.spec.bandwidth {
+            None => t,
+            Some(bytes_per_ms) => {
+                let size = serde_json::to_vec(&msg).unwrap().len() as i64;
+                let start = p.link_free_at.max(t);
+                p.link_free_at = start + (size + bytes_per_ms - 1) / bytes_per_ms;
+                p.link_free_at
+            }
+        };
+        let waiting = 1 + self
+            .in_flight
+            .iter()
+            .filter(|m| m.sent > t && matches!(&m.dest, Dest::Peer(d) if *d == to))
+            .count();
+        p.max_outbox = p.max_outbox.max(waiting);
+        let at = sent + p.spec.latency_ms;
+        if waiting > SLOW_PEER_OUTBOX {
+            self.too_slow.push(to.clone());
+            self.leave(&to.0);
+            return;
+        }
+        self.in_flight.push(InFlight {
+            at,
+            sent,
+            dest: Dest::Peer(to),
+            msg,
+        });
+    }
+
+    /// Most messages ever waiting in the leader's outbox to `name`.
+    pub fn max_outbox(&self, name: &str) -> usize {
+        self.peers[&id(name)].max_outbox
     }
 
     fn route_peer(&mut self, peer: &PeerId, fx: Vec<PeerEffect>) {
@@ -425,6 +476,7 @@ impl Sim {
                     let at = t + p.spec.latency_ms;
                     self.in_flight.push(InFlight {
                         at,
+                        sent: t,
                         dest: Dest::Leader { from: peer.clone() },
                         msg,
                     });

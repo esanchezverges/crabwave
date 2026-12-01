@@ -24,6 +24,14 @@ pub const CHAT_BURST: i64 = 5;
 pub const CHAT_INTERVAL_MS: i64 = 1_000;
 /// Told to a peer whose chat was dropped (once per burst of dropped messages).
 pub const CHAT_THROTTLED: &str = "slow down: chat is limited to about one message per second";
+/// Queue requests (`add`, `skip`, `pause`, `resume`) per peer: bursts of up to this many...
+pub const REQUEST_BURST: i64 = 5;
+/// ...then one per this many ms. Each accepted one broadcasts the whole queue (up to ~36 KB),
+/// so a flood would swamp every peer's link. Requests beyond that are dropped.
+pub const REQUEST_INTERVAL_MS: i64 = 1_000;
+/// Told to a peer whose requests were dropped (once per flood).
+pub const REQUESTS_THROTTLED: &str =
+    "slow down: add/skip/pause/resume are limited to about one per second";
 /// Told to a peer the host removed, just before it is disconnected.
 pub const KICKED: &str = "the host removed you from the room";
 
@@ -41,44 +49,75 @@ pub enum LeaderEffect {
     },
 }
 
-/// A token bucket for one peer's chat, in "ms of credit": each message costs
-/// [`CHAT_INTERVAL_MS`], credit refills 1 per ms up to [`CHAT_BURST`] messages.
+/// A token bucket for one peer and one kind of message, in "ms of credit": each message
+/// costs `interval` ms, credit refills 1 per ms up to `burst` messages.
 #[derive(Debug, Clone, Copy)]
-struct ChatBucket {
+struct Bucket {
     credit: i64,
     at: HostMs,
+    burst: i64,
+    interval: i64,
     /// Already told the peer to slow down; forgotten once the bucket is full again (the
     /// peer paused), so a steady flood is warned once, not once per accepted message.
     warned: bool,
 }
 
-impl ChatBucket {
-    const FULL: i64 = CHAT_BURST * CHAT_INTERVAL_MS;
-
-    fn new(now: HostMs) -> Self {
+impl Bucket {
+    fn new(burst: i64, interval: i64, now: HostMs) -> Self {
         Self {
-            credit: Self::FULL,
+            credit: burst * interval,
             at: now,
+            burst,
+            interval,
             warned: false,
         }
     }
 
     /// Takes one message's credit if there is enough.
     fn take(&mut self, now: HostMs) -> bool {
+        let full = self.burst * self.interval;
         let elapsed = now.saturating_sub(self.at).max(0);
-        self.credit = self.credit.saturating_add(elapsed).min(Self::FULL);
+        self.credit = self.credit.saturating_add(elapsed).min(full);
         self.at = now;
-        if self.credit == Self::FULL {
+        if self.credit == full {
             self.warned = false;
         }
-        if self.credit >= CHAT_INTERVAL_MS {
-            self.credit -= CHAT_INTERVAL_MS;
+        if self.credit >= self.interval {
+            self.credit -= self.interval;
             true
         } else {
             false
         }
     }
+
+    /// `None` if the message may go through; otherwise what to send back: one notice per
+    /// flood, then nothing.
+    fn check(
+        buckets: &mut HashMap<PeerId, Bucket>,
+        from: &PeerId,
+        (burst, interval, notice): (i64, i64, &str),
+        now: HostMs,
+    ) -> Option<Vec<LeaderEffect>> {
+        let bucket = buckets
+            .entry(from.clone())
+            .or_insert_with(|| Bucket::new(burst, interval, now));
+        if bucket.take(now) {
+            return None;
+        }
+        if std::mem::replace(&mut bucket.warned, true) {
+            return Some(vec![]);
+        }
+        Some(vec![LeaderEffect::Send {
+            to: from.clone(),
+            msg: Message::Notice {
+                text: notice.into(),
+            },
+        }])
+    }
 }
+
+const CHAT_LIMIT: (i64, i64, &str) = (CHAT_BURST, CHAT_INTERVAL_MS, CHAT_THROTTLED);
+const REQUEST_LIMIT: (i64, i64, &str) = (REQUEST_BURST, REQUEST_INTERVAL_MS, REQUESTS_THROTTLED);
 
 #[derive(Debug)]
 pub struct Leader {
@@ -92,7 +131,9 @@ pub struct Leader {
     /// Host time at which the current track became current.
     current_since: HostMs,
     /// Chat rate limit per peer in the room.
-    chat: HashMap<PeerId, ChatBucket>,
+    chat: HashMap<PeerId, Bucket>,
+    /// Rate limit on queue requests (add, skip, pause, resume) per peer in the room.
+    requests: HashMap<PeerId, Bucket>,
 }
 
 impl Leader {
@@ -105,6 +146,7 @@ impl Leader {
             ready: HashMap::new(),
             current_since: 0,
             chat: HashMap::new(),
+            requests: HashMap::new(),
         }
     }
 
@@ -144,6 +186,7 @@ impl Leader {
     fn remove_peer(&mut self, peer: &PeerId, now: HostMs) -> Vec<LeaderEffect> {
         self.peers.remove(peer);
         self.chat.remove(peer);
+        self.requests.remove(peer);
         // A peer rejoining under the same name has to download again.
         for set in self.ready.values_mut() {
             set.remove(peer);
@@ -199,22 +242,17 @@ impl Leader {
     }
 
     fn apply(&mut self, from: &PeerId, msg: Message, now: HostMs) -> Vec<LeaderEffect> {
+        if matches!(
+            msg,
+            Message::Add { .. } | Message::Skip | Message::Pause | Message::Resume
+        ) && let Some(out) = Bucket::check(&mut self.requests, from, REQUEST_LIMIT, now)
+        {
+            return out;
+        }
         let changed = match msg {
             Message::Chat { text, .. } => {
-                let bucket = self
-                    .chat
-                    .entry(from.clone())
-                    .or_insert_with(|| ChatBucket::new(now));
-                if !bucket.take(now) {
-                    if std::mem::replace(&mut bucket.warned, true) {
-                        return vec![];
-                    }
-                    return vec![LeaderEffect::Send {
-                        to: from.clone(),
-                        msg: Message::Notice {
-                            text: CHAT_THROTTLED.into(),
-                        },
-                    }];
+                if let Some(out) = Bucket::check(&mut self.chat, from, CHAT_LIMIT, now) {
+                    return out;
                 }
                 // Never trust the sender's claimed `from`. Control chars could inject
                 // terminal escape sequences on other peers; invisible ones spoof text.
@@ -719,10 +757,55 @@ mod tests {
             track.url = "x".repeat(crate::protocol::MAX_URL + 1);
         }
         assert!(l.handle(&peer("host"), long, 0).is_empty());
+        // One per second, under the request rate limit.
         for i in 0..=MAX_UPCOMING + 5 {
-            l.handle(&peer("host"), add(&format!("t{i}")), 0);
+            l.handle(&peer("host"), add(&format!("t{i}")), i as i64 * 1_000);
         }
         assert_eq!(l.state().upcoming.len(), MAX_UPCOMING);
+    }
+
+    #[test]
+    fn request_floods_are_dropped_with_one_notice() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        l.handle(&peer("host"), add("a"), 0);
+        let notice = LeaderEffect::Send {
+            to: peer("ana"),
+            msg: Message::Notice {
+                text: REQUESTS_THROTTLED.into(),
+            },
+        };
+        let mut broadcasts = 0;
+        let mut notices = 0;
+        // 100 pause/resume per second for 5 s.
+        for i in 0..500 {
+            let msg = if i % 2 == 0 {
+                Message::Pause
+            } else {
+                Message::Resume
+            };
+            for e in l.handle(&peer("ana"), msg, i * 10) {
+                match e {
+                    LeaderEffect::Broadcast(Message::Queue(_)) => broadcasts += 1,
+                    e if e == notice => notices += 1,
+                    _ => {}
+                }
+            }
+        }
+        // The burst, then about one per second.
+        assert!(
+            broadcasts <= REQUEST_BURST + 5,
+            "{broadcasts} queue broadcasts"
+        );
+        assert_eq!(notices, 1);
+        // Others aren't affected, and the peer is served again after a pause.
+        assert!(!l.handle(&peer("host"), Message::Skip, 5_000).is_empty());
+        let fx = l.handle(&peer("ana"), add("b"), 20_000);
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, LeaderEffect::Broadcast(Message::Queue(_)))),
+            "{fx:?}"
+        );
     }
 
     #[test]
