@@ -1,5 +1,7 @@
 //! What the user typed in a room: a chat line or a `!command`.
 
+use crabwave_core::peer::MAX_OUTPUT_LATENCY_MS;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Chat(String),
@@ -13,6 +15,8 @@ pub enum Input {
     Ticket,
     /// Host only: remove someone from the room.
     Kick(String),
+    /// Show (`None`) or set the output latency compensation, in ms.
+    Offset(Option<i64>),
     Help,
     Quit,
     /// A mistyped command, with what to tell the user. Never sent as chat.
@@ -28,6 +32,7 @@ commands:
   !queue                       show the queue
   /ticket                      show the room ticket to share
   /kick <name>                 (host) remove someone from the room
+  /offset [ms]                 play ms ahead for slow audio (Bluetooth: ~150-250)
   /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
 
@@ -46,8 +51,13 @@ pub fn parse(line: &str) -> Input {
     if let Some(name) = line.strip_prefix("/kick ") {
         return Input::Kick(name.trim().to_owned());
     }
-    let Some(command) = line.strip_prefix('!') else {
-        return Input::Chat(line.to_owned());
+    let command = match (line.strip_prefix('!'), line.strip_prefix("/offset")) {
+        (Some(command), _) => command,
+        // `/offset` is local, like `/ticket`; other slash lines stay chat.
+        (None, Some(rest)) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            &line[1..]
+        }
+        _ => return Input::Chat(line.to_owned()),
     };
     let (name, rest) = command
         .split_once(char::is_whitespace)
@@ -62,7 +72,26 @@ pub fn parse(line: &str) -> Input {
         ("help" | "h", "") => Input::Help,
         ("ticket" | "t", "") => Input::Ticket,
         ("quit", "") => Input::Quit,
+        ("offset", "") => Input::Offset(None),
+        ("offset", ms) => match parse_offset(ms) {
+            Ok(ms) => Input::Offset(Some(ms)),
+            Err(why) => Input::Invalid(why),
+        },
         _ => Input::Invalid(format!("unknown command {line:?}, try !help")),
+    }
+}
+
+/// An output latency in ms, as typed (`200` or `200ms`): 0 to
+/// [`MAX_OUTPUT_LATENCY_MS`]. Negative values are refused: they would mean playing *behind*
+/// the room, which only makes sense to match someone else's slow output, and they should
+/// set their own offset instead.
+pub fn parse_offset(text: &str) -> Result<i64, String> {
+    let digits = text.trim().trim_end_matches("ms").trim_end();
+    match digits.parse::<i64>() {
+        Ok(ms) if (0..=MAX_OUTPUT_LATENCY_MS).contains(&ms) => Ok(ms),
+        _ => Err(format!(
+            "offset must be 0 to {MAX_OUTPUT_LATENCY_MS} ms: how late your speakers or headphones play (Bluetooth: ~150-250)"
+        )),
     }
 }
 
@@ -108,5 +137,19 @@ mod tests {
         assert!(matches!(parse("!ticket please"), Input::Invalid(_)));
         // Other slash lines are chat, as before.
         assert_eq!(parse("/shrug"), Input::Chat("/shrug".into()));
+        assert_eq!(parse("/offsets"), Input::Chat("/offsets".into()));
+    }
+
+    #[test]
+    fn offset() {
+        assert_eq!(parse("/offset"), Input::Offset(None));
+        assert_eq!(parse("/offset 200"), Input::Offset(Some(200)));
+        assert_eq!(parse("!offset 150ms"), Input::Offset(Some(150)));
+        assert_eq!(parse("/offset 150 ms"), Input::Offset(Some(150)));
+        assert_eq!(parse("/offset 0"), Input::Offset(Some(0)));
+        assert_eq!(parse("/offset 1000"), Input::Offset(Some(1000)));
+        for bad in ["/offset -50", "/offset 1001", "/offset lots", "/offset 1.5"] {
+            assert!(matches!(parse(bad), Input::Invalid(_)), "{bad}");
+        }
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crabwave_core::leader::MAX_CHAT_LEN;
-use crabwave_core::peer::{Peer, PeerEffect};
+use crabwave_core::peer::{DownloadStatus, Peer, PeerEffect, retry_delay};
 use crabwave_core::protocol::{Message, PeerId, TrackId, TrackRef, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::app::{Action, App, Download, title};
+use crate::app::{Action, App, title};
 use crate::input::{self, Input};
 use crate::{show, ui};
 
@@ -37,6 +37,8 @@ pub struct Options {
     pub is_host: bool,
     /// Line-based output instead of the TUI.
     pub plain: bool,
+    /// Output latency compensation to start with (`--offset`).
+    pub offset_ms: i64,
 }
 
 /// Background work finishing.
@@ -45,7 +47,6 @@ enum Done {
         query: String,
         result: Result<TrackRef>,
     },
-    Started(TrackId),
     Downloaded {
         track: TrackRef,
         result: Result<()>,
@@ -74,6 +75,10 @@ pub async fn run(link: &mut Link, options: Options) -> Result<()> {
             "* you are {}. type to chat, !help for commands, /quit to leave.",
             show(&link.me)
         ));
+        if options.offset_ms != 0 {
+            app.set_offset(options.offset_ms);
+            app.show_offset();
+        }
         session(
             link,
             &cache,
@@ -102,9 +107,9 @@ async fn session(
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as i64;
     let mut peer = Peer::new(now());
+    peer.set_output_latency(app.offset_ms);
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
-    let downloads = spawn_downloader(cache.clone(), done_tx.clone());
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // In raw mode Ctrl-C arrives as a key instead; this covers `--plain`.
@@ -112,6 +117,15 @@ async fn session(
     tokio::pin!(ctrl_c);
 
     loop {
+        for track in peer
+            .queue()
+            .upcoming
+            .iter()
+            .map(|i| &i.track)
+            .chain(peer.queue().now_playing.as_ref().map(|np| &np.item.track))
+        {
+            app.set_download(track.id.clone(), peer.download_status(&track.id));
+        }
         screen.show(app)?;
         let effects = tokio::select! {
             _ = &mut ctrl_c => return Ok(()),
@@ -155,6 +169,16 @@ async fn session(
                         None
                     }
                     Input::Kick(name) => Some(Message::Kick { peer: PeerId(name) }),
+                    Input::Offset(None) => {
+                        app.show_offset();
+                        None
+                    }
+                    Input::Offset(Some(ms)) => {
+                        peer.set_output_latency(ms);
+                        app.set_offset(peer.output_latency());
+                        app.show_offset();
+                        None
+                    }
                     Input::Help => {
                         app.show_help(input::HELP);
                         None
@@ -197,18 +221,24 @@ async fn session(
                     app.error(format!("* could not find {query:?}: {e:#}"));
                     vec![]
                 }
-                Done::Started(id) => {
-                    app.set_download(id, Download::Active);
-                    vec![]
-                }
                 Done::Downloaded { track, result: Ok(()) } => {
-                    app.set_download(track.id.clone(), Download::Done);
-                    peer.download_finished(track.id)
+                    peer.download_finished(track.id, now())
                 }
                 Done::Downloaded { track, result: Err(e) } => {
-                    app.set_download(track.id.clone(), Download::Failed);
-                    app.error(format!("* could not download {}: {e:#}", title(&track)));
-                    vec![]
+                    let effects = peer.download_failed(track.id.clone(), now());
+                    let next = match peer.download_status(&track.id) {
+                        DownloadStatus::Retrying { failures } => {
+                            let secs = retry_delay(failures).unwrap_or(0) / 1000;
+                            format!("retrying in {secs} s")
+                        }
+                        DownloadStatus::Failed => "giving up on it".into(),
+                        _ => "no longer queued".into(),
+                    };
+                    app.error(format!(
+                        "* could not download {} ({next}): {e:#}",
+                        title(&track)
+                    ));
+                    effects
                 }
             },
             _ = tick.tick() => {
@@ -234,9 +264,13 @@ async fn session(
                     .send(msg)
                     .await
                     .context("disconnected from the room")?,
+                // `Peer` asks for one download at a time.
                 PeerEffect::Download(track) => {
-                    app.set_download(track.id.clone(), Download::Waiting);
-                    let _ = downloads.send(track);
+                    let (cache, done) = (cache.clone(), done_tx.clone());
+                    tokio::spawn(async move {
+                        let result = cache.download(&track).await.map(drop);
+                        let _ = done.send(Done::Downloaded { track, result });
+                    });
                 }
                 PeerEffect::Player(cmd) => {
                     if let Err(e) = mpv.apply(cmd, |id: &TrackId| cache.find(id)).await {
@@ -247,24 +281,6 @@ async fn session(
             }
         }
     }
-}
-
-/// Downloads one track at a time, in the order `Peer` asked for them (current track first).
-fn spawn_downloader(
-    cache: Cache,
-    done: mpsc::UnboundedSender<Done>,
-) -> mpsc::UnboundedSender<TrackRef> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<TrackRef>();
-    tokio::spawn(async move {
-        while let Some(track) = rx.recv().await {
-            let _ = done.send(Done::Started(track.id.clone()));
-            let result = cache.download(&track).await.map(drop);
-            if done.send(Done::Downloaded { track, result }).is_err() {
-                break;
-            }
-        }
-    });
-    tx
 }
 
 /// Where the [`App`] is shown.

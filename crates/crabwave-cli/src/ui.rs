@@ -10,6 +10,7 @@
 //! │ * bob joined                   │└──────────────────────────────┘
 //! │                                │┌ People ──────────────────────┐
 //! │                                ││ ana     Direct · 3 ms        │
+//! │                                ││ eric    (you) · offset +200  │
 //! └────────────────────────────────┘└──────────────────────────────┘
 //! ┌ > ─────────────────────────────────────────────────────────────┐
 //! └────────────────────────────────────────────────────────────────┘
@@ -58,7 +59,11 @@ pub fn render(app: &App, f: &mut Frame) {
 
 fn render_now_playing(app: &App, f: &mut Frame, area: Rect) {
     let role = if app.is_host { " · hosting" } else { "" };
-    let block = Block::bordered().title(format!(" crabwave · you are {}{role} ", show(&app.me)));
+    let block = Block::bordered().title(format!(
+        " crabwave · you are {}{role}{} ",
+        show(&app.me),
+        offset_text(app.offset_ms)
+    ));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [top, bottom] = Layout::vertical([Constraint::Length(1); 2]).areas(inner);
@@ -87,10 +92,13 @@ fn render_now_playing(app: &App, f: &mut Frame, area: Rect) {
 
     if playing.state == PlayState::Waiting {
         let mine = match playing.download {
-            Some(Download::Done) => "you're ready",
-            Some(Download::Failed) => "your download failed",
-            Some(Download::Active) => "you're downloading",
-            Some(Download::Waiting) | None => "your download is queued",
+            Some(Download::Ready) => "you're ready".to_string(),
+            Some(Download::Failed) => "your download failed".into(),
+            Some(Download::Retrying { failures }) => {
+                format!("your download failed {failures}×, retrying")
+            }
+            Some(Download::Downloading) => "you're downloading".into(),
+            Some(Download::Queued) | None => "your download is queued".into(),
         };
         let people = app.people();
         let ready = people.iter().filter(|p| p.ready == Some(true)).count();
@@ -181,17 +189,29 @@ fn render_queue(app: &App, f: &mut Frame, area: Rect) {
         .enumerate()
         .map(|(i, (item, download))| {
             let (mark, style) = match download {
-                Some(Download::Done) => ("✓", Style::new().green()),
-                Some(Download::Active) => ("↓", Style::new().yellow()),
+                Some(Download::Ready) => ("✓", Style::new().green()),
+                Some(Download::Downloading) => ("↓", Style::new().yellow()),
+                Some(Download::Retrying { .. }) => ("↻", Style::new().yellow()),
                 Some(Download::Failed) => ("✗", Style::new().red()),
-                Some(Download::Waiting) | None => ("·", Style::new().dim()),
+                Some(Download::Queued) | None => ("·", Style::new().dim()),
             };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::raw(format!("{}. ", i + 1)),
                 Span::styled(format!("{mark} "), style),
                 Span::raw(describe_track(&item.track)),
                 Span::raw(format!(" · {}", show(&item.added_by))).dim(),
-            ])
+            ];
+            match download {
+                Some(Download::Retrying { failures }) => spans.push(Span::styled(
+                    format!(" · failed {failures}×, retrying"),
+                    style,
+                )),
+                Some(Download::Failed) => {
+                    spans.push(Span::styled(" · download failed", style));
+                }
+                _ => {}
+            }
+            Line::from(spans)
         })
         .collect();
     let title = format!(" Queue ({}) ", app.queue.upcoming.len());
@@ -233,7 +253,12 @@ fn render_people(app: &App, f: &mut Frame, area: Rect) {
             .filter_map(|(on, tag)| on.then_some(tag))
             .collect();
         if !tags.is_empty() {
-            spans.push(Span::raw(format!("({}) ", tags.join(", "))).dim());
+            let offset = if person.you {
+                offset_text(app.offset_ms)
+            } else {
+                String::new()
+            };
+            spans.push(Span::raw(format!("({}){offset} ", tags.join(", "))).dim());
         }
         if !person.you && app.is_host {
             spans.extend(conn_spans(person.link.as_ref()));
@@ -245,6 +270,15 @@ fn render_people(app: &App, f: &mut Frame, area: Rect) {
         Paragraph::new(lines).block(Block::bordered().title(title)),
         area,
     );
+}
+
+/// The output latency compensation, if any, for titles: ` · offset +200 ms`.
+fn offset_text(ms: i64) -> String {
+    if ms == 0 {
+        String::new()
+    } else {
+        format!(" · offset +{ms} ms")
+    }
 }
 
 fn conn_spans(conn: Option<&ConnStatus>) -> Vec<Span<'static>> {
@@ -342,7 +376,7 @@ mod tests {
             Some(("Around the World", Some(false))),
             &["Next One"],
         ));
-        app.set_download(TrackId("Next One".into()), Download::Done);
+        app.set_download(TrackId("Next One".into()), Download::Ready);
         app.set_position(Some(30_500));
         app.chat(&PeerId("ana".into()), "hello room");
         let screen = draw(&app, 100, 24);
@@ -404,7 +438,7 @@ mod tests {
         assert!(screen.contains("nothing playing"), "{screen}");
 
         app.set_queue(state(Some(("Song", None)), &[]));
-        app.set_download(TrackId("Song".into()), Download::Active);
+        app.set_download(TrackId("Song".into()), Download::Downloading);
         let screen = draw(&app, 100, 24);
         assert!(
             screen.contains("waiting for everyone's download: 0/3 ready (you're downloading)"),
@@ -438,6 +472,27 @@ mod tests {
         let screen = draw(&app, 100, 24);
         assert!(screen.contains("0/3 ready"), "{screen}");
         assert!(!screen.contains('✓'), "{screen}");
+    }
+
+    #[test]
+    fn offset_and_download_retries_are_shown() {
+        let mut app = host_app();
+        app.set_offset(200);
+        app.set_queue(state(Some(("Song", Some(false))), &["Flaky", "Broken"]));
+        app.set_download(TrackId("Flaky".into()), Download::Retrying { failures: 2 });
+        app.set_download(TrackId("Broken".into()), Download::Failed);
+        let screen = draw(&app, 120, 24);
+        for expected in [
+            "you are eric · hosting · offset +200 ms",
+            "(you, host) · offset +200 ms",
+            "1. ↻ Flaky [1:01] · ana · failed 2×, retrying",
+            "2. ✗ Broken [1:01] · ana · download failed",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected:?} missing in\n{screen}"
+            );
+        }
     }
 
     #[test]

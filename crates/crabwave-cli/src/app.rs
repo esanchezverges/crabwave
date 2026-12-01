@@ -20,14 +20,8 @@ pub const MAX_INPUT_CHARS: usize = MAX_CHAT_LEN;
 /// Lines moved by PageUp / PageDown in the chat pane.
 const SCROLL_STEP: usize = 5;
 
-/// This peer's copy of a queued track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Download {
-    Waiting,
-    Active,
-    Done,
-    Failed,
-}
+/// This peer's copy of a queued track, as `Peer` reports it.
+pub use crabwave_core::peer::DownloadStatus as Download;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLine {
@@ -111,6 +105,8 @@ pub struct App {
     /// What the local player last reported.
     pub position_ms: Option<i64>,
     pub downloads: HashMap<TrackId, Download>,
+    /// Output latency compensation: how far ahead of the room this peer plays.
+    pub offset_ms: i64,
     pub view: View,
     /// Chat pane lines scrolled up from the bottom (0 = following new lines).
     pub scroll: usize,
@@ -139,6 +135,7 @@ impl App {
             conns: Vec::new(),
             position_ms: None,
             downloads: HashMap::new(),
+            offset_ms: 0,
             view: View::Room,
             scroll: 0,
             log: VecDeque::new(),
@@ -220,6 +217,23 @@ impl App {
 
     pub fn set_download(&mut self, track: TrackId, state: Download) {
         self.downloads.insert(track, state);
+    }
+
+    pub fn set_offset(&mut self, ms: i64) {
+        self.offset_ms = ms;
+    }
+
+    /// `/offset` without a value.
+    pub fn show_offset(&mut self) {
+        let line = if self.offset_ms == 0 {
+            "* offset: 0 ms (no output latency compensation). /offset <ms> to play ahead".into()
+        } else {
+            format!(
+                "* offset: you play {} ms ahead to make up for slow audio output. /offset 0 to turn off",
+                self.offset_ms
+            )
+        };
+        self.info(line);
     }
 
     pub fn show_ticket(&mut self) {
@@ -631,12 +645,12 @@ pub(crate) mod tests {
         assert_eq!(app.playing(), None);
 
         app.set_queue(state(Some(("a", None)), &["b"]));
-        app.set_download(TrackId("a".into()), Download::Active);
+        app.set_download(TrackId("a".into()), Download::Downloading);
         app.set_position(Some(5_000)); // stale: nothing has started
         let p = app.playing().unwrap();
         assert_eq!(p.state, PlayState::Waiting);
         assert_eq!(p.position_ms, None);
-        assert_eq!(p.download, Some(Download::Active));
+        assert_eq!(p.download, Some(Download::Downloading));
 
         app.set_queue(state(Some(("a", Some(false))), &["b"]));
         app.set_position(Some(70_000)); // past the end: clamped to the duration
@@ -792,6 +806,17 @@ pub(crate) mod tests {
         assert_eq!(people[1].link, None);
         assert!(people[1].you);
         assert_eq!(app.host_link(), None);
+    }
+
+    #[test]
+    fn offset_is_shown_on_request() {
+        let mut app = app();
+        app.show_offset();
+        app.set_offset(200);
+        app.show_offset();
+        let log = plain_log(&app);
+        assert!(log[0].starts_with("* offset: 0 ms"), "{log:?}");
+        assert!(log[1].contains("200 ms ahead"), "{log:?}");
     }
 
     #[test]

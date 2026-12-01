@@ -1,10 +1,11 @@
 //! Deterministic in-memory room: a fake network (per-peer latency), fake clocks
-//! (per-peer offset), fake downloads (per-peer duration) and fake players
-//! (per-peer playback rate), all driven by one simulated "true" time.
+//! (per-peer offset), fake downloads (per-peer duration, scripted failures) and fake
+//! players (per-peer playback rate and output latency), all driven by one simulated
+//! "true" time.
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crabwave_core::leader::{Leader, LeaderEffect};
 use crabwave_core::peer::{Peer, PeerEffect};
@@ -22,6 +23,9 @@ pub struct PeerSpec {
     pub download_ms: i64,
     /// 1.0 = perfect; 1.02 = the player runs 2% fast.
     pub playback_rate: f64,
+    /// The audio device's latency: sound reaches the ear this long after the player
+    /// decodes it (see [`Sim::heard`]). Not known to the peer unless the test tells it.
+    pub output_latency_ms: i64,
 }
 
 impl Default for PeerSpec {
@@ -31,6 +35,7 @@ impl Default for PeerSpec {
             latency_ms: 0,
             download_ms: 1_000,
             playback_rate: 1.0,
+            output_latency_ms: 0,
         }
     }
 }
@@ -101,10 +106,40 @@ struct SimPeer {
     spec: PeerSpec,
     peer: Peer,
     player: FakePlayer,
+    /// Downloads of a track that still have to fail before one succeeds.
+    fail_plan: HashMap<TrackId, u32>,
+    /// Downloads started, per track.
+    attempts: HashMap<TrackId, u32>,
+    /// Downloads in flight now, and the most ever at once.
+    active: usize,
+    max_active: usize,
     /// Last `Roster` received: (peers, host).
     roster: Option<(Vec<PeerId>, PeerId)>,
     /// Last `Readiness` received: (track, ready peers).
     readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
+}
+
+impl SimPeer {
+    fn new(spec: PeerSpec, now: i64) -> Self {
+        Self {
+            spec,
+            peer: Peer::new(now),
+            player: FakePlayer::new(spec.playback_rate),
+            fail_plan: HashMap::new(),
+            attempts: HashMap::new(),
+            active: 0,
+            max_active: 0,
+            roster: None,
+            readiness: None,
+        }
+    }
+}
+
+struct FakeDownload {
+    done_at: i64,
+    peer: PeerId,
+    track: TrackId,
+    ok: bool,
 }
 
 enum Dest {
@@ -125,7 +160,7 @@ pub struct Sim {
     leader: Leader,
     peers: BTreeMap<PeerId, SimPeer>,
     in_flight: Vec<InFlight>,
-    downloads: Vec<(i64, PeerId, TrackId)>,
+    downloads: Vec<FakeDownload>,
     /// (receiver, sender, text)
     pub chat: Vec<(PeerId, PeerId, String)>,
     /// Connections being closed: (true time the last queued message arrives, peer).
@@ -149,16 +184,7 @@ impl Sim {
         };
         let host = id(host);
         let mut peers = BTreeMap::new();
-        peers.insert(
-            host.clone(),
-            SimPeer {
-                spec,
-                peer: Peer::new(spec.clock_offset),
-                player: FakePlayer::new(spec.playback_rate),
-                roster: None,
-                readiness: None,
-            },
-        );
+        peers.insert(host.clone(), SimPeer::new(spec, spec.clock_offset));
         Self {
             t: 0,
             leader: Leader::new(host.clone()),
@@ -179,13 +205,7 @@ impl Sim {
 
     pub fn join(&mut self, name: &str, spec: PeerSpec) {
         let peer = id(name);
-        let sim_peer = SimPeer {
-            spec,
-            peer: Peer::new(self.t + spec.clock_offset),
-            player: FakePlayer::new(spec.playback_rate),
-            roster: None,
-            readiness: None,
-        };
+        let sim_peer = SimPeer::new(spec, self.t + spec.clock_offset);
         self.peers.insert(peer.clone(), sim_peer);
         let fx = self.leader.peer_joined(peer, self.leader_now());
         self.route_leader(fx);
@@ -207,6 +227,36 @@ impl Sim {
             dest: Dest::Leader { from },
             msg,
         });
+    }
+
+    /// `name` sets its output latency compensation (e.g. `/offset`).
+    pub fn set_output_latency(&mut self, name: &str, ms: i64) {
+        self.peers
+            .get_mut(&id(name))
+            .unwrap()
+            .peer
+            .set_output_latency(ms);
+    }
+
+    /// The next `times` downloads of `track` by `name` fail.
+    pub fn fail_downloads(&mut self, name: &str, track: &str, times: u32) {
+        let p = self.peers.get_mut(&id(name)).unwrap();
+        p.fail_plan.insert(TrackId(track.into()), times);
+    }
+
+    /// How many times `name` started downloading `track`.
+    pub fn download_attempts(&self, name: &str, track: &str) -> u32 {
+        let p = &self.peers[&id(name)];
+        p.attempts.get(&TrackId(track.into())).copied().unwrap_or(0)
+    }
+
+    /// The most downloads `name` ever ran at once.
+    pub fn max_parallel_downloads(&self, name: &str) -> usize {
+        self.peers[&id(name)].max_active
+    }
+
+    pub fn peer(&self, name: &str) -> &Peer {
+        &self.peers[&id(name)].peer
     }
 
     pub fn run_for(&mut self, ms: i64) {
@@ -275,14 +325,20 @@ impl Sim {
 
         let (done, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.downloads)
             .into_iter()
-            .partition(|d| d.0 <= t);
+            .partition(|d| d.done_at <= t);
         self.downloads = pending;
-        for (_, peer, track) in done {
-            let Some(p) = self.peers.get_mut(&peer) else {
+        for d in done {
+            let Some(p) = self.peers.get_mut(&d.peer) else {
                 continue;
             };
-            let fx = p.peer.download_finished(track);
-            self.route_peer(&peer, fx);
+            p.active -= 1;
+            let now = t + p.spec.clock_offset;
+            let fx = if d.ok {
+                p.peer.download_finished(d.track, now)
+            } else {
+                p.peer.download_failed(d.track, now)
+            };
+            self.route_peer(&d.peer, fx);
         }
 
         let fx = self.leader.tick(self.leader_now());
@@ -359,8 +415,22 @@ impl Sim {
                     });
                 }
                 PeerEffect::Download(track) => {
-                    self.downloads
-                        .push((t + p.spec.download_ms, peer.clone(), track.id))
+                    *p.attempts.entry(track.id.clone()).or_default() += 1;
+                    let ok = match p.fail_plan.get_mut(&track.id) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            false
+                        }
+                        _ => true,
+                    };
+                    p.active += 1;
+                    p.max_active = p.max_active.max(p.active);
+                    self.downloads.push(FakeDownload {
+                        done_at: t + p.spec.download_ms,
+                        peer: peer.clone(),
+                        track: track.id,
+                        ok,
+                    });
                 }
                 PeerEffect::Player(cmd) => p.player.apply(cmd, t),
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
@@ -413,15 +483,30 @@ impl Sim {
         self.peers[&id(name)].player.position(self.t)
     }
 
+    /// What `name` hears: the player's position minus the device's output latency.
+    pub fn heard(&self, name: &str) -> Option<i64> {
+        let p = &self.peers[&id(name)];
+        Some(p.player.position(self.t)? - p.spec.output_latency_ms)
+    }
+
     /// Max minus min player position, if every peer has the current track loaded.
     pub fn spread(&self) -> Option<i64> {
+        self.spread_by(|p, t| p.player.position(t))
+    }
+
+    /// Like [`Sim::spread`], but of what each peer hears (see [`Sim::heard`]).
+    pub fn heard_spread(&self) -> Option<i64> {
+        self.spread_by(|p, t| Some(p.player.position(t)? - p.spec.output_latency_ms))
+    }
+
+    fn spread_by(&self, at: impl Fn(&SimPeer, i64) -> Option<i64>) -> Option<i64> {
         let current = self.now_playing()?;
         let mut positions = Vec::new();
         for p in self.peers.values() {
             if p.player.loaded.as_ref() != Some(&current) {
                 return None;
             }
-            positions.push(p.player.position(self.t)?);
+            positions.push(at(p, self.t)?);
         }
         Some(positions.iter().max()? - positions.iter().min()?)
     }
