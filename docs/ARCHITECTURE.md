@@ -1,0 +1,68 @@
+# Architecture
+
+## Idea
+
+No audio travels between peers. Every client downloads each track itself (yt-dlp) and
+plays it locally (mpv). The network only carries small messages: chat, the queue, and
+"track X is at position P at host time T". Playback is synced by syncing *clocks*.
+
+## Host-authoritative over P2P
+
+The room creator runs the **leader**: the single owner of queue order and timing. Peers
+send requests (`Add`, `Skip`, `Pause`, ...); the leader applies them in arrival order and
+broadcasts the full `QueueState`. This avoids conflict resolution between peers while
+keeping direct peer connections and no server. Host migration is a later milestone.
+
+```
+ ┌──────────── host ─────────────────┐         ┌──────────── friend ───────────┐
+ │ Leader (queue, timing)            │◄───────►│                               │
+ │ Peer   (clock, downloads, player) │  P2P    │ Peer (clock, downloads, player)│
+ │ adapters: net · mpv · yt-dlp · TUI│         │ adapters: net · mpv · yt-dlp · TUI│
+ └───────────────────────────────────┘         └───────────────────────────────┘
+```
+
+The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
+
+## Layers
+
+| Crate | Role | I/O? |
+|---|---|---|
+| `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
+| `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI. | Yes |
+| *(planned)* `crabwave-net` | iroh transport: room tickets, connections, framing. | Yes |
+| *(planned)* `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
+| *(planned)* `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to cache. | Yes |
+
+## Sync model
+
+- **Clock:** peers `Ping` the leader; offset = `host_time − (sent_at + rtt/2)`, taking the
+  lowest-RTT sample of the last 8 (`sync::ClockSync`).
+- **Anchor:** the leader describes playback as `Anchor { at, position_ms, paused }`:
+  at host time `at` the track is at `position_ms`. Before `at`, or while paused, peers
+  hold at `position_ms`; after, position = `position_ms + (now − at)`.
+- **Start:** a new track has no anchor until every peer sent `Ready` (downloaded), or
+  `READY_TIMEOUT_MS` passes. Then `at = now + START_LEAD_MS`, so the message reaches
+  everyone before it is due. Peers preload the track paused at 0 meanwhile.
+- **Late join:** the joiner downloads, then loads straight at the expected position.
+- **Drift:** each tick, peers compare the player's reported position with the expected one
+  and seek if it is more than 250 ms off while playing (20 ms while held), with a 1 s
+  cooldown between seeks.
+- **End of track:** the leader advances when position ≥ `duration_ms`.
+
+## Testing
+
+`crates/crabwave-core/tests/common` is a deterministic simulated room: per-peer clock
+offset, latency, download time and playback rate, all in one simulated time. Scenarios in
+`tests/room_sync.rs` cover skewed clocks, late join, drift, pause/resume, skip, track end
+and slow downloaders. They run in milliseconds.
+
+## Milestones
+
+1. **Local playback:** `crabwave play <url>`: yt-dlp download to cache, mpv IPC adapter
+   driving `PlayerCmd`, plus an integration test against headless mpv.
+2. **Two peers, chat:** iroh room ticket, join, framed JSON messages, chat in a plain CLI.
+3. **Shared queue:** `!add <query>` resolves via yt-dlp, leader orders, everyone prefetches.
+4. **Synced playback:** run `Leader`/`Peer` tick loops for real; `scripts/dev-room.sh`
+   to spawn several local peers in tmux.
+5. **TUI:** ratatui panes for chat, queue and now playing; `!skip`, `!pause`, `!resume`.
+6. **Later:** host migration, vote skip, P2P file fallback, GUI (Tauri).

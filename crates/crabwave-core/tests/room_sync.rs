@@ -1,0 +1,200 @@
+//! Multi-peer scenarios run through the simulated room in `common`.
+
+mod common;
+
+use common::{PeerSpec, Sim, track};
+use crabwave_core::peer::DRIFT_THRESHOLD_MS;
+use crabwave_core::protocol::{Message, PeerId, TrackId};
+
+/// Host plus two friends with skewed clocks, different latencies and download speeds.
+fn room() -> Sim {
+    let mut sim = Sim::new(
+        "host",
+        PeerSpec {
+            clock_offset: 1_000_000,
+            download_ms: 2_000,
+            ..Default::default()
+        },
+    );
+    sim.join(
+        "ana",
+        PeerSpec {
+            clock_offset: 400,
+            latency_ms: 40,
+            download_ms: 3_000,
+            ..Default::default()
+        },
+    );
+    sim.join(
+        "ben",
+        PeerSpec {
+            clock_offset: -250,
+            latency_ms: 80,
+            download_ms: 5_000,
+            ..Default::default()
+        },
+    );
+    sim.run_for(2_000); // let clocks sync
+    sim
+}
+
+fn add(sim: &mut Sim, from: &str, id: &str, duration_ms: i64) {
+    sim.send(
+        from,
+        Message::Add {
+            track: track(id, duration_ms),
+        },
+    );
+}
+
+fn tid(id: &str) -> Option<TrackId> {
+    Some(TrackId(id.into()))
+}
+
+#[test]
+fn peers_start_together_despite_clock_skew() {
+    let mut sim = room();
+    add(&mut sim, "ana", "song", 60_000);
+    sim.run_for(8_000);
+
+    assert_eq!(sim.now_playing(), tid("song"));
+    assert!(
+        sim.position("host").unwrap() > 0,
+        "track should have started"
+    );
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn late_joiner_syncs_mid_song() {
+    let mut sim = room();
+    add(&mut sim, "ana", "song", 120_000);
+    sim.run_for(20_000);
+
+    sim.join(
+        "cat",
+        PeerSpec {
+            clock_offset: -5_000,
+            latency_ms: 60,
+            download_ms: 3_000,
+            ..Default::default()
+        },
+    );
+    sim.run_for(6_000);
+
+    assert_eq!(sim.loaded("cat"), tid("song"));
+    assert!(sim.position("cat").unwrap() > 15_000);
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn drifting_player_is_corrected() {
+    let mut sim = Sim::new("host", PeerSpec::default());
+    sim.join(
+        "fast",
+        PeerSpec {
+            latency_ms: 30,
+            playback_rate: 1.02,
+            ..Default::default()
+        },
+    );
+    sim.run_for(2_000);
+    add(&mut sim, "host", "song", 300_000);
+    sim.run_for(5_000);
+
+    // 2% fast over 60 s would be 1.2 s off without correction.
+    let worst = sim.run_tracking_spread(60_000);
+    assert!(worst <= DRIFT_THRESHOLD_MS + 10, "worst spread {worst}");
+}
+
+#[test]
+fn pause_and_resume_keep_peers_aligned() {
+    let mut sim = room();
+    add(&mut sim, "ana", "song", 120_000);
+    sim.run_for(15_000);
+
+    sim.send("ben", Message::Pause);
+    sim.run_for(2_000);
+    let paused_at = sim.position("host").unwrap();
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+    sim.run_for(3_000);
+    assert_eq!(sim.position("host"), Some(paused_at), "should stay paused");
+
+    sim.send("ana", Message::Resume);
+    sim.run_for(3_000);
+    assert!(sim.position("host").unwrap() > paused_at + 2_000);
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn track_end_and_skip_advance_the_queue() {
+    let mut sim = room();
+    add(&mut sim, "ana", "short", 5_000);
+    add(&mut sim, "ben", "long", 120_000);
+    sim.run_for(15_000);
+
+    assert_eq!(sim.now_playing(), tid("long"));
+    assert!(sim.position("host").unwrap() > 0);
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+
+    sim.send("host", Message::Skip);
+    sim.run_for(1_000);
+    assert_eq!(sim.now_playing(), None);
+    for p in ["host", "ana", "ben"] {
+        assert_eq!(sim.loaded(p), None, "{p} should have stopped");
+    }
+}
+
+#[test]
+fn slow_downloader_does_not_block_the_room() {
+    let mut sim = Sim::new("host", PeerSpec::default());
+    sim.join(
+        "ana",
+        PeerSpec {
+            latency_ms: 20,
+            ..Default::default()
+        },
+    );
+    sim.join(
+        "slow",
+        PeerSpec {
+            latency_ms: 50,
+            download_ms: 30_000,
+            ..Default::default()
+        },
+    );
+    sim.run_for(2_000);
+    add(&mut sim, "ana", "song", 300_000);
+
+    sim.run_for(20_000); // past the ready timeout
+    assert!(
+        sim.position("host").unwrap() > 0,
+        "room should start without the slow peer"
+    );
+    assert_eq!(sim.loaded("slow"), None);
+
+    sim.run_for(15_000); // slow peer finishes and catches up
+    assert_eq!(sim.loaded("slow"), tid("song"));
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn chat_is_relayed_to_everyone_with_the_real_sender() {
+    let mut sim = room();
+    sim.send(
+        "ana",
+        Message::Chat {
+            from: PeerId("someone-else".into()),
+            text: "hola".into(),
+        },
+    );
+    sim.run_for(500);
+
+    let ana = PeerId("ana".into());
+    let received: Vec<_> = sim
+        .chat
+        .iter()
+        .filter(|(_, from, text)| *from == ana && text == "hola")
+        .collect();
+    assert_eq!(received.len(), 3);
+}

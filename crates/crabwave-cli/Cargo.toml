@@ -1,0 +1,13 @@
+[package]
+name = "crabwave-cli"
+description = "crabwave terminal client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "crabwave"
+path = "src/main.rs"
+
+[dependencies]
+crabwave-core.workspace = true
