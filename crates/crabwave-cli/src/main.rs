@@ -1,21 +1,22 @@
 //! crabwave terminal client.
 //!
 //! Wiring only: this binary connects `crabwave-core` to the real adapters
-//! (yt-dlp, mpv, network, and later the TUI). Keep logic out of here.
+//! (yt-dlp, mpv, network; the room loop is in `room`). Keep logic out of here.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::player::PlayerCmd;
-use crabwave_core::protocol::{MAX_TITLE_CHARS, Message, PeerId, sanitize_display};
+use crabwave_core::protocol::{MAX_TITLE_CHARS, PeerId, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
-use crabwave_net::{Link, Network, Ticket};
+use crabwave_net::{Network, Ticket};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod doctor;
+mod input;
+mod room;
 
 /// Listen to a shared music queue with friends, peer to peer.
 #[derive(Parser)]
@@ -88,59 +89,16 @@ async fn main() -> Result<()> {
             println!(
                 "room open. share this ticket:\n\n{ticket}\n\nfriends join with: crabwave join <ticket>\n"
             );
-            let result = chat(&mut link).await;
+            let result = room::run(&mut link).await;
             handle.shutdown().await;
             result
         }
         Command::Join { ticket, room } => {
             eprintln!("connecting…");
             let mut link = crabwave_net::join(&ticket, &room.name(), room.network()).await?;
-            let result = chat(&mut link).await;
+            let result = room::run(&mut link).await;
             link.leave().await;
             result
-        }
-    }
-}
-
-/// Line-based chat over a room link. Shared by host and joiners.
-async fn chat(link: &mut Link) -> Result<()> {
-    println!("you are {}. type to chat, /quit to leave.", show(&link.me));
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut roster: Vec<PeerId> = Vec::new();
-    loop {
-        tokio::select! {
-            line = stdin.next_line() => match line.context("reading stdin")?.as_deref().map(str::trim) {
-                None | Some("/quit") => return Ok(()),
-                Some("") => {}
-                Some(text) => {
-                    let msg = Message::Chat { from: link.me.clone(), text: text.to_owned() };
-                    link.tx.send(msg).await.context("disconnected from the room")?;
-                }
-            },
-            msg = link.rx.recv() => match msg {
-                None => {
-                    println!("* disconnected from the room");
-                    return Ok(());
-                }
-                Some(Message::Chat { from, text }) => {
-                    println!("[{}] {}", show(&from), sanitize_display(&text, MAX_CHAT_LEN));
-                }
-                Some(Message::Roster { peers }) => {
-                    if roster.is_empty() {
-                        let names: Vec<String> = peers.iter().map(show).collect();
-                        println!("* in the room: {}", names.join(", "));
-                    } else {
-                        for p in peers.iter().filter(|p| !roster.contains(p)) {
-                            println!("* {} joined", show(p));
-                        }
-                        for p in roster.iter().filter(|p| !peers.contains(p)) {
-                            println!("* {} left", show(p));
-                        }
-                    }
-                    roster = peers;
-                }
-                Some(_) => {}
-            },
         }
     }
 }
