@@ -17,6 +17,7 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use crate::frame::{read_frame, write_frame};
 use crate::names::{unique_name, validate_name};
+use crate::status::{Conns, Remote};
 use crate::{Link, Network, Ticket, bind};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,13 +89,15 @@ pub async fn host(name: &str, network: Network) -> Result<(Ticket, Link, HostHan
 
     let writers = HashMap::from([(me.clone(), to_ui)]);
     tokio::spawn(leader_task(Leader::new(me.clone()), writers, events_rx));
-    tokio::spawn(accept_loop(endpoint.clone(), events_tx));
+    let conns = Conns::default();
+    tokio::spawn(accept_loop(endpoint.clone(), events_tx, conns.clone()));
 
     let link = Link {
         me,
         tx: ui_tx,
         rx: ui_rx,
         task: None,
+        conns,
     };
     Ok((ticket, link, HostHandle { endpoint }))
 }
@@ -154,15 +157,16 @@ async fn leader_task(
     }
 }
 
-async fn accept_loop(endpoint: Endpoint, events: mpsc::Sender<Event>) {
+async fn accept_loop(endpoint: Endpoint, events: mpsc::Sender<Event>, conns: Conns) {
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(serve(incoming, events.clone()));
+        tokio::spawn(serve(incoming, events.clone(), conns.clone()));
     }
 }
 
-async fn serve(incoming: Incoming, events: mpsc::Sender<Event>) {
+async fn serve(incoming: Incoming, events: mpsc::Sender<Event>, conns: Conns) {
     let Ok(conn) = incoming.await else { return };
-    let result = serve_connection(&conn, &events).await;
+    let result = serve_connection(&conn, &events, &conns).await;
+    conns.remove(&conn);
     let reason: &[u8] = if result.is_ok() {
         b"bye"
     } else {
@@ -171,7 +175,11 @@ async fn serve(incoming: Incoming, events: mpsc::Sender<Event>) {
     conn.close(0u32.into(), reason);
 }
 
-async fn serve_connection(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<()> {
+async fn serve_connection(
+    conn: &Connection,
+    events: &mpsc::Sender<Event>,
+    conns: &Conns,
+) -> Result<()> {
     let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
         .await
         .context("handshake timeout")??;
@@ -187,6 +195,8 @@ async fn serve_connection(conn: &Connection, events: &mpsc::Sender<Event>) -> Re
     let (reply, assigned) = oneshot::channel();
     events.send(Event::Join { wanted, tx, reply }).await?;
     let me = assigned.await?;
+    // Listed only once joined: rogue or half-open connections never show up.
+    conns.add(Remote::Peer(me.clone()), conn.clone());
 
     let writer = async {
         while let Some(msg) = rx.recv().await {
