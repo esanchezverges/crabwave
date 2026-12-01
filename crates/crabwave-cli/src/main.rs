@@ -1,8 +1,10 @@
 //! crabwave terminal client.
 //!
 //! Wiring only: this binary connects `crabwave-core` to the real adapters
-//! (yt-dlp, mpv, network; the room loop is in `room`). Keep logic out of here.
+//! (yt-dlp, mpv, network; the room loop is in `room`, its screen state in `app`, drawn by
+//! `ui`). Keep logic out of here.
 
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -14,9 +16,11 @@ use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::{Network, Ticket};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod app;
 mod doctor;
 mod input;
 mod room;
+mod ui;
 
 /// Listen to a shared music queue with friends, peer to peer.
 #[derive(Parser)]
@@ -57,6 +61,9 @@ struct RoomArgs {
     /// Localhost only: no relays or address lookup (for testing).
     #[arg(long)]
     local: bool,
+    /// Line-based output instead of the full-screen UI (also used when not on a terminal).
+    #[arg(long)]
+    plain: bool,
 }
 
 impl RoomArgs {
@@ -66,6 +73,10 @@ impl RoomArgs {
             .or_else(|| std::env::var("USER").ok()) // Unix
             .or_else(|| std::env::var("USERNAME").ok()) // Windows
             .unwrap_or_else(|| "anon".into())
+    }
+
+    fn plain(&self) -> bool {
+        self.plain || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()
     }
 
     fn network(&self) -> Network {
@@ -89,14 +100,24 @@ async fn main() -> Result<()> {
             println!(
                 "room open. share this ticket:\n\n{ticket}\n\nfriends join with: crabwave join <ticket>\n"
             );
-            let result = room::run(&mut link).await;
+            let options = room::Options {
+                ticket: ticket.to_string(),
+                is_host: true,
+                plain: room.plain(),
+            };
+            let result = room::run(&mut link, options).await;
             handle.shutdown().await;
             result
         }
         Command::Join { ticket, room } => {
             eprintln!("connecting…");
             let mut link = crabwave_net::join(&ticket, &room.name(), room.network()).await?;
-            let result = room::run(&mut link).await;
+            let options = room::Options {
+                ticket: ticket.to_string(),
+                is_host: false,
+                plain: room.plain(),
+            };
+            let result = room::run(&mut link, options).await;
             link.leave().await;
             result
         }

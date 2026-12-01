@@ -1,29 +1,42 @@
-//! A room session: runs the core [`Peer`] against the room link, yt-dlp and mpv.
+//! A room session: runs the core [`Peer`] against the room link, yt-dlp and mpv, and
+//! shows it all through an [`App`]: drawn as a TUI, or printed line by line (`--plain`).
 //!
 //! Wiring only. The leader decides what plays and when; `Peer` decides what to download
-//! and what to tell the player. This loop feeds them inputs (messages, the clock, mpv's
-//! position, finished downloads) and carries out their effects.
+//! and what to tell the player; `App` decides what the screen shows. This loop feeds them
+//! inputs (messages, keys, the clock, mpv's position, finished downloads) and carries out
+//! their effects.
 
+use std::io::Write;
+use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use crabwave_core::leader::MAX_CHAT_LEN;
+use anyhow::{Context, Result, anyhow, bail};
 use crabwave_core::peer::{Peer, PeerEffect};
-use crabwave_core::protocol::{
-    MAX_TITLE_CHARS, Message, PeerId, QueueItem, QueueState, TrackId, TrackRef, sanitize_display,
-};
+use crabwave_core::protocol::{Message, TrackId, TrackRef};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::Link;
+use crossterm::event::{self, Event, KeyEvent};
+use ratatui::DefaultTerminal;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::app::{Action, App, Download, title};
 use crate::input::{self, Input};
-use crate::{clock, show};
+use crate::{show, ui};
 
-/// How often the player's position is checked against where it should be.
+/// How often the player's position is checked against where it should be (and the TUI
+/// redrawn).
 const TICK: Duration = Duration::from_millis(50);
+
+pub struct Options {
+    /// The ticket to show with `/ticket`.
+    pub ticket: String,
+    pub is_host: bool,
+    /// Line-based output instead of the TUI.
+    pub plain: bool,
+}
 
 /// Background work finishing.
 enum Done {
@@ -31,16 +44,47 @@ enum Done {
         query: String,
         result: Result<TrackRef>,
     },
+    Started(TrackId),
     Downloaded {
         track: TrackRef,
         result: Result<()>,
     },
 }
 
-pub async fn run(link: &mut Link) -> Result<()> {
+/// What the user did.
+enum UserEvent {
+    /// `--plain`: a line from stdin; `None` at end of input.
+    Line(Option<String>),
+    /// TUI: a key press.
+    Key(KeyEvent),
+    /// TUI: the terminal was resized.
+    Resize,
+}
+
+pub async fn run(link: &mut Link, options: Options) -> Result<()> {
     let cache = Cache::new(Cache::default_dir())?;
     let (mpv, mut mpv_events) = Mpv::spawn(&[]).await?;
-    let result = session(link, &cache, &mpv, &mut mpv_events).await;
+    let result = async {
+        // Entered only once mpv runs, so startup errors print normally. Dropping `screen`
+        // restores the terminal, also on error; ratatui's panic hook covers panics.
+        let (mut screen, user) = Screen::start(options.plain)?;
+        let mut app = App::new(link.me.clone(), options.ticket, options.is_host);
+        app.info(format!(
+            "* you are {}. type to chat, !help for commands, /quit to leave.",
+            show(&link.me)
+        ));
+        session(
+            link,
+            &cache,
+            &mpv,
+            &mut mpv_events,
+            &mut app,
+            &mut screen,
+            user,
+        )
+        .await
+    }
+    .await;
     mpv.quit().await;
     result
 }
@@ -50,32 +94,43 @@ async fn session(
     cache: &Cache,
     mpv: &Mpv,
     mpv_events: &mut mpsc::UnboundedReceiver<MpvEvent>,
+    app: &mut App,
+    screen: &mut Screen,
+    mut user: mpsc::UnboundedReceiver<UserEvent>,
 ) -> Result<()> {
-    println!(
-        "you are {}. type to chat, !help for commands, /quit to leave.",
-        show(&link.me)
-    );
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as i64;
     let mut peer = Peer::new(now());
-    let mut roster: Vec<PeerId> = Vec::new();
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let downloads = spawn_downloader(cache.clone(), done_tx.clone());
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // In raw mode Ctrl-C arrives as a key instead; this covers `--plain`.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
+        screen.show(app)?;
         let effects = tokio::select! {
-            line = stdin.next_line() => {
-                let line = line.context("reading stdin")?.unwrap_or_else(|| "/quit".into());
+            _ = &mut ctrl_c => return Ok(()),
+            event = user.recv() => {
+                let line = match event {
+                    None | Some(UserEvent::Line(None)) => return Ok(()),
+                    Some(UserEvent::Line(Some(line))) => line,
+                    Some(UserEvent::Key(key)) => match app.on_key(key) {
+                        None => continue,
+                        Some(Action::Quit) => return Ok(()),
+                        Some(Action::Submit(line)) => line,
+                    },
+                    Some(UserEvent::Resize) => continue,
+                };
                 let request = match input::parse(&line) {
                     Input::Quit => return Ok(()),
                     Input::Empty => None,
                     Input::Chat(text) => Some(Message::Chat { from: link.me.clone(), text }),
                     Input::Add(query) => {
-                        println!("* searching for {query:?}…");
+                        app.info(format!("* searching for {query:?}…"));
                         let done = done_tx.clone();
                         tokio::spawn(async move {
                             let result = crabwave_fetch::resolve(&query).await;
@@ -87,35 +142,34 @@ async fn session(
                     Input::Pause => Some(Message::Pause),
                     Input::Resume => Some(Message::Resume),
                     Input::Queue => {
-                        print_queue(peer.queue());
+                        app.show_queue();
+                        None
+                    }
+                    Input::Ticket => {
+                        app.show_ticket();
                         None
                     }
                     Input::Help => {
-                        println!("{}", input::HELP);
+                        app.show_help(input::HELP);
                         None
                     }
                     Input::Invalid(why) => {
-                        println!("* {why}");
+                        app.error(format!("* {why}"));
                         None
                     }
                 };
                 request.map(PeerEffect::ToLeader).into_iter().collect()
             }
             msg = link.rx.recv() => match msg {
-                None => {
-                    println!("* disconnected from the room");
-                    return Ok(());
-                }
+                None => bail!("disconnected from the room"),
                 Some(Message::Roster { peers }) => {
-                    print_roster_change(&roster, &peers);
-                    roster = peers;
+                    app.set_roster(peers);
                     vec![]
                 }
                 Some(msg) => {
-                    let before = peer.queue().clone();
                     let effects = peer.handle(msg, now());
-                    for line in queue_changes(&before, peer.queue()) {
-                        println!("{line}");
+                    if peer.queue() != &app.queue {
+                        app.set_queue(peer.queue().clone());
                     }
                     effects
                 }
@@ -125,23 +179,33 @@ async fn session(
                     vec![PeerEffect::ToLeader(Message::Add { track })]
                 }
                 Done::Resolved { query, result: Err(e) } => {
-                    println!("* could not find {query:?}: {e:#}");
+                    app.error(format!("* could not find {query:?}: {e:#}"));
                     vec![]
                 }
-                Done::Downloaded { track, result: Ok(()) } => peer.download_finished(track.id),
+                Done::Started(id) => {
+                    app.set_download(id, Download::Active);
+                    vec![]
+                }
+                Done::Downloaded { track, result: Ok(()) } => {
+                    app.set_download(track.id.clone(), Download::Done);
+                    peer.download_finished(track.id)
+                }
                 Done::Downloaded { track, result: Err(e) } => {
-                    println!("* could not download {}: {e:#}", title(&track));
+                    app.set_download(track.id.clone(), Download::Failed);
+                    app.error(format!("* could not download {}: {e:#}", title(&track)));
                     vec![]
                 }
             },
             _ = tick.tick() => {
                 let position = mpv.position_ms().await?;
+                app.set_position(position);
+                app.set_connections(link.connections());
                 peer.tick(now(), position)
             }
             event = mpv_events.recv() => match event {
                 None => bail!("mpv exited"),
                 Some(MpvEvent::EndFile { reason }) if reason == "error" => {
-                    println!("* mpv could not play the track");
+                    app.error("* mpv could not play the track");
                     vec![]
                 }
                 Some(_) => vec![],
@@ -156,20 +220,15 @@ async fn session(
                     .await
                     .context("disconnected from the room")?,
                 PeerEffect::Download(track) => {
+                    app.set_download(track.id.clone(), Download::Waiting);
                     let _ = downloads.send(track);
                 }
                 PeerEffect::Player(cmd) => {
                     if let Err(e) = mpv.apply(cmd, |id: &TrackId| cache.find(id)).await {
-                        println!("* player: {e:#}");
+                        app.error(format!("* player: {e:#}"));
                     }
                 }
-                PeerEffect::Chat { from, text } => {
-                    println!(
-                        "[{}] {}",
-                        show(&from),
-                        sanitize_display(&text, MAX_CHAT_LEN)
-                    );
-                }
+                PeerEffect::Chat { from, text } => app.chat(&from, &text),
             }
         }
     }
@@ -183,6 +242,7 @@ fn spawn_downloader(
     let (tx, mut rx) = mpsc::unbounded_channel::<TrackRef>();
     tokio::spawn(async move {
         while let Some(track) = rx.recv().await {
+            let _ = done.send(Done::Started(track.id.clone()));
             let result = cache.download(&track).await.map(drop);
             if done.send(Done::Downloaded { track, result }).is_err() {
                 break;
@@ -192,178 +252,81 @@ fn spawn_downloader(
     tx
 }
 
-fn print_roster_change(before: &[PeerId], after: &[PeerId]) {
-    if before.is_empty() {
-        let names: Vec<String> = after.iter().map(show).collect();
-        println!("* in the room: {}", names.join(", "));
-        return;
-    }
-    for p in after.iter().filter(|p| !before.contains(p)) {
-        println!("* {} joined", show(p));
-    }
-    for p in before.iter().filter(|p| !after.contains(p)) {
-        println!("* {} left", show(p));
-    }
+/// Where the [`App`] is shown.
+enum Screen {
+    /// Prints each new log line once.
+    Plain {
+        printed: usize,
+    },
+    Tui(Tui),
 }
 
-fn print_queue(queue: &QueueState) {
-    match &queue.now_playing {
-        None => println!("* nothing playing. !add <url or search terms> to start"),
-        Some(np) => {
-            let state = match np.anchor {
-                None => "waiting for downloads",
-                Some(a) if a.paused => "paused",
-                Some(_) => "playing",
-            };
-            println!("♪ {} ({state})", describe(&np.item));
+impl Screen {
+    fn start(plain: bool) -> Result<(Self, mpsc::UnboundedReceiver<UserEvent>)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if plain {
+            tokio::spawn(async move {
+                let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+                loop {
+                    let line = stdin.next_line().await.unwrap_or(None);
+                    let end = line.is_none();
+                    if tx.send(UserEvent::Line(line)).is_err() || end {
+                        break;
+                    }
+                }
+            });
+            return Ok((Screen::Plain { printed: 0 }, rx));
         }
+        let terminal = ratatui::try_init().context("could not start the terminal UI")?;
+        let screen = Screen::Tui(Tui(terminal));
+        // crossterm's reader blocks, so it gets a thread. It stops once the room loop is
+        // gone (checked between polls).
+        thread::spawn(move || {
+            while !tx.is_closed() {
+                match event::poll(Duration::from_millis(100)) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => break,
+                }
+                let sent = match event::read() {
+                    Ok(Event::Key(key)) => tx.send(UserEvent::Key(key)),
+                    Ok(Event::Resize(..)) => tx.send(UserEvent::Resize),
+                    Ok(_) => Ok(()),
+                    Err(_) => break,
+                };
+                if sent.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((screen, rx))
     }
-    for (i, item) in queue.upcoming.iter().enumerate() {
-        println!("  {}. {}", i + 1, describe(item));
-    }
-}
 
-/// Lines announcing what changed between two queue states (new tracks, track changes,
-/// pause/resume). Empty if nothing visible changed.
-fn queue_changes(before: &QueueState, after: &QueueState) -> Vec<String> {
-    let mut out = Vec::new();
-
-    // Tracks only join at the end and leave from the front, so anything in `after` that
-    // can't be matched against `before` is new.
-    let mut old: Vec<&QueueItem> = queued(before).collect();
-    let now_item = after.now_playing.as_ref().map(|np| &np.item);
-    for item in queued(after) {
-        if let Some(i) = old.iter().position(|o| *o == item) {
-            old.remove(i);
-        } else if Some(item) != now_item {
-            out.push(format!(
-                "+ {} queued by {}",
-                describe_track(&item.track),
-                show(&item.added_by)
-            ));
+    fn show(&mut self, app: &App) -> Result<()> {
+        match self {
+            Screen::Plain { printed } => {
+                let (lines, total) = app.log_since(*printed);
+                let mut out = std::io::stdout().lock();
+                for line in lines {
+                    writeln!(out, "{}", line.plain())?;
+                }
+                *printed = total;
+            }
+            Screen::Tui(tui) => {
+                tui.0
+                    .draw(|f| ui::render(app, f))
+                    .map_err(|e| anyhow!("drawing the terminal UI: {e}"))?;
+            }
         }
+        Ok(())
     }
-
-    match (&before.now_playing, &after.now_playing) {
-        // A new track is current: a different item, or the same one queued again
-        // (its anchor is reset while it waits for downloads).
-        (b, Some(a))
-            if b.as_ref()
-                .is_none_or(|b| b.item != a.item || (b.anchor.is_some() && a.anchor.is_none())) =>
-        {
-            out.push(format!("♪ now playing: {}", describe(&a.item)));
-        }
-        (Some(_), None) => out.push("♪ queue finished".into()),
-        (Some(b), Some(a)) => match (b.anchor, a.anchor) {
-            (Some(b), Some(a)) if !b.paused && a.paused => out.push("⏸ paused".into()),
-            (Some(b), Some(a)) if b.paused && !a.paused => out.push("▶ resumed".into()),
-            _ => {}
-        },
-        (None, _) => {} // covered by the first arm
-    }
-    out
 }
 
-fn queued(queue: &QueueState) -> impl Iterator<Item = &QueueItem> {
-    queue
-        .now_playing
-        .iter()
-        .map(|np| &np.item)
-        .chain(&queue.upcoming)
-}
+/// The TUI terminal; restores the normal screen when dropped.
+struct Tui(DefaultTerminal);
 
-fn describe(item: &QueueItem) -> String {
-    format!(
-        "{} · added by {}",
-        describe_track(&item.track),
-        show(&item.added_by)
-    )
-}
-
-fn describe_track(track: &TrackRef) -> String {
-    let length = track.duration_ms.map_or_else(|| "live".into(), clock);
-    format!("{} [{length}]", title(track))
-}
-
-fn title(track: &TrackRef) -> String {
-    sanitize_display(&track.title, MAX_TITLE_CHARS)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crabwave_core::protocol::{Anchor, NowPlaying};
-
-    fn item(id: &str) -> QueueItem {
-        QueueItem {
-            track: TrackRef {
-                id: TrackId(id.into()),
-                url: format!("https://example.com/{id}"),
-                title: id.into(),
-                duration_ms: Some(61_000),
-            },
-            added_by: PeerId("ana".into()),
-        }
-    }
-
-    fn state(now: Option<(&str, Option<bool>)>, upcoming: &[&str]) -> QueueState {
-        QueueState {
-            version: 0,
-            now_playing: now.map(|(id, paused)| NowPlaying {
-                item: item(id),
-                anchor: paused.map(|paused| Anchor {
-                    at: 0,
-                    position_ms: 0,
-                    paused,
-                }),
-            }),
-            upcoming: upcoming.iter().map(|id| item(id)).collect(),
-        }
-    }
-
-    #[test]
-    fn first_track_is_announced_as_now_playing_only() {
-        let lines = queue_changes(&state(None, &[]), &state(Some(("a", None)), &[]));
-        assert_eq!(lines, ["♪ now playing: a [1:01] · added by ana"]);
-    }
-
-    #[test]
-    fn added_tracks_are_announced() {
-        let before = state(Some(("a", Some(false))), &["b"]);
-        let after = state(Some(("a", Some(false))), &["b", "b", "c"]);
-        assert_eq!(
-            queue_changes(&before, &after),
-            ["+ b [1:01] queued by ana", "+ c [1:01] queued by ana"]
-        );
-    }
-
-    #[test]
-    fn track_changes_and_pauses_are_announced() {
-        let playing = state(Some(("a", Some(false))), &["b"]);
-        let paused = state(Some(("a", Some(true))), &["b"]);
-        assert_eq!(queue_changes(&playing, &paused), ["⏸ paused"]);
-        assert_eq!(queue_changes(&paused, &playing), ["▶ resumed"]);
-
-        let next = state(Some(("b", None)), &[]);
-        assert_eq!(
-            queue_changes(&playing, &next),
-            ["♪ now playing: b [1:01] · added by ana"]
-        );
-        // The start of the current track (anchor set) is not news.
-        assert!(queue_changes(&next, &state(Some(("b", Some(false))), &[])).is_empty());
-        assert_eq!(
-            queue_changes(&next, &state(None, &[])),
-            ["♪ queue finished"]
-        );
-    }
-
-    #[test]
-    fn same_track_queued_twice_is_announced_when_it_plays_again() {
-        let first = state(Some(("a", Some(false))), &["a"]);
-        let again = state(Some(("a", None)), &[]);
-        assert_eq!(
-            queue_changes(&first, &again),
-            ["♪ now playing: a [1:01] · added by ana"]
-        );
+impl Drop for Tui {
+    fn drop(&mut self) {
+        ratatui::restore();
     }
 }

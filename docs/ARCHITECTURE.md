@@ -28,10 +28,28 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 | Crate | Role | I/O? |
 |---|---|---|
 | `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
-| `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI. | Yes |
+| `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI (see below). | Yes |
 | `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. `Link::connections()` reports each connection as direct/relayed with its RTT. | Yes |
 | `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
 | `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to `~/.cache/crabwave`. | Yes |
+
+## Room client (`crabwave-cli`)
+
+- `room`: the session loop. Feeds `Peer` (messages, ticks with mpv's position, finished
+  downloads), carries out its effects, and reports everything to an `App`.
+- `app`: `App`, the screen's state as plain data: queue, roster, connection snapshots
+  (`Link::connections()`, polled every tick), player position, per-track download state, a
+  bounded log (chat + room events), and the input line. Updated by methods per event,
+  including `on_key`, which edits the input and returns `Submit(line)` / `Quit`. No I/O, so
+  its transitions are unit-tested.
+- `ui`: `render(&App, &mut Frame)` with ratatui: layout and styling only. Tested against
+  ratatui's `TestBackend`.
+- `input`: parses a submitted line into a command or chat.
+
+Two screens show the same `App`: the TUI (crossterm, alternate screen; a thread forwards
+key events; the terminal is restored on drop and by ratatui's panic hook) or `--plain`,
+which prints each new log line once. Ctrl-C and `/quit` leave through the same path:
+`Link::leave` / host shutdown, mpv quit.
 
 ## Sync model
 
@@ -75,7 +93,7 @@ WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[i
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
 handshake, dedupe, spoofing, leaving, rogue connections, and connection status (direct, with RTT).
 
-End to end by hand: `scripts/dev-room.sh 2 --silent`, `!add` a track in one pane, and read
+End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output), `!add` a track in one pane, and read
 each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one
 machine stay within a few ms of each other; a late joiner within ~30 ms.
 
@@ -88,5 +106,6 @@ machine stay within a few ms of each other; a late joiner within ~30 ms.
 4. ✅ **Synced playback:** `crabwave-cli`'s `room` module runs `Peer` against the link, mpv
    and a download queue; `!skip`, `!pause`, `!resume`. `scripts/dev-room.sh` spawns
    several local peers in tmux.
-5. **TUI:** ratatui panes for chat, queue and now playing.
+5. ✅ **TUI:** ratatui panes for now playing, queue (with download state), chat and room
+   events, and people with Direct/Relay + RTT per connection. `--plain` keeps the line mode.
 6. **Later:** host migration, vote skip, P2P file fallback, GUI (Tauri).
