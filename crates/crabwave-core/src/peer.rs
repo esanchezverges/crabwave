@@ -1,7 +1,7 @@
 //! Per-client logic: mirrors the leader's queue, downloads tracks, keeps the
 //! clock synced and steers the local player to where playback should be.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::player::PlayerCmd;
 use crate::protocol::{LocalMs, Message, PeerId, QueueState, TrackId, TrackRef};
@@ -13,13 +13,53 @@ pub const DRIFT_THRESHOLD_MS: i64 = 250;
 pub const HOLD_TOLERANCE_MS: i64 = 20;
 /// Give the player time to settle after a load/seek before correcting again.
 pub const SEEK_COOLDOWN_MS: i64 = 1_000;
+/// When a held player starts, seek first (still paused, so inaudible) if it is further
+/// off than this: the start reached us late, e.g. because of a large output latency.
+/// Above the client's tick so on-time starts are left alone.
+pub const LATE_START_MS: i64 = 100;
 pub const PING_INTERVAL_FAST_MS: i64 = 200;
 pub const PING_INTERVAL_MS: i64 = 2_000;
+/// Largest output latency compensation accepted, below [`crate::leader::START_LEAD_MS`] so a
+/// track start still reaches this peer before it has to start playing.
+pub const MAX_OUTPUT_LATENCY_MS: i64 = 1_000;
+/// After a failed download, wait this long before each retry. One entry per retry: after
+/// the last one fails, the peer gives up on that track.
+pub const DOWNLOAD_RETRY_DELAYS_MS: [i64; 3] = [2_000, 5_000, 15_000];
+
+/// How long to wait before trying a download again after `failures` failed attempts
+/// (1 = the first attempt failed). `None`: give up.
+pub fn retry_delay(failures: u32) -> Option<i64> {
+    let i = usize::try_from(failures.checked_sub(1)?).ok()?;
+    DOWNLOAD_RETRY_DELAYS_MS.get(i).copied()
+}
+
+/// This peer's copy of a queued track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    /// Not started: another download runs first (one at a time, in queue order).
+    Queued,
+    Downloading,
+    Ready,
+    /// Failed `failures` times; tried again after a delay.
+    Retrying {
+        failures: u32,
+    },
+    /// Every attempt failed. Tried afresh only if the track leaves the queue and comes back.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    count: u32,
+    /// `None` once the peer gave up.
+    retry_at: Option<LocalMs>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PeerEffect {
     ToLeader(Message),
-    /// Fetch this track into the local cache, then call [`Peer::download_finished`].
+    /// Fetch this track into the local cache, then call [`Peer::download_finished`] or
+    /// [`Peer::download_failed`]. Only one download is asked for at a time.
     Download(TrackRef),
     Player(PlayerCmd),
     /// A chat line to show in the UI.
@@ -33,8 +73,13 @@ pub enum PeerEffect {
 pub struct Peer {
     clock: ClockSync,
     queue: QueueState,
-    requested: HashSet<TrackId>,
     available: HashSet<TrackId>,
+    /// The download in progress: the first queued track that is missing and not waiting
+    /// for a retry. One at a time keeps the current track's download fast and still
+    /// prefetches the next ones while it plays.
+    downloading: Option<TrackId>,
+    /// Queued tracks whose download failed.
+    failures: HashMap<TrackId, Failure>,
     /// Queued tracks we told the leader we have. The leader forgets a track once it leaves
     /// the queue, so we do too, and announce it again if it is queued again.
     announced: HashSet<TrackId>,
@@ -43,6 +88,11 @@ pub struct Peer {
     paused: bool,
     last_seek_at: Option<LocalMs>,
     next_ping_at: LocalMs,
+    /// How far ahead of the room this peer plays, to make up for its audio output's
+    /// latency (e.g. Bluetooth headphones).
+    output_latency_ms: i64,
+    /// The latency changed: re-seek on the next report even if within the drift threshold.
+    resync: bool,
 }
 
 impl Peer {
@@ -50,13 +100,45 @@ impl Peer {
         Self {
             clock: ClockSync::new(),
             queue: QueueState::default(),
-            requested: HashSet::new(),
             available: HashSet::new(),
+            downloading: None,
+            failures: HashMap::new(),
             announced: HashSet::new(),
             loaded: None,
             paused: false,
             last_seek_at: None,
             next_ping_at: now,
+            output_latency_ms: 0,
+            resync: false,
+        }
+    }
+
+    pub fn output_latency(&self) -> i64 {
+        self.output_latency_ms
+    }
+
+    /// Play `ms` ahead of the room (clamped to `0..=MAX_OUTPUT_LATENCY_MS`), so that sound
+    /// leaving a slow output (Bluetooth: 100–300 ms) reaches the ear in sync. Takes effect
+    /// on the next [`Peer::tick`], with a seek if the player is already playing.
+    pub fn set_output_latency(&mut self, ms: i64) {
+        let ms = ms.clamp(0, MAX_OUTPUT_LATENCY_MS);
+        if ms != self.output_latency_ms {
+            self.output_latency_ms = ms;
+            self.resync = true;
+        }
+    }
+
+    pub fn download_status(&self, track: &TrackId) -> DownloadStatus {
+        if self.available.contains(track) {
+            DownloadStatus::Ready
+        } else if self.downloading.as_ref() == Some(track) {
+            DownloadStatus::Downloading
+        } else {
+            match self.failures.get(track) {
+                Some(Failure { retry_at: None, .. }) => DownloadStatus::Failed,
+                Some(f) => DownloadStatus::Retrying { failures: f.count },
+                None => DownloadStatus::Queued,
+            }
         }
     }
 
@@ -78,19 +160,18 @@ impl Peer {
                 let queued: HashSet<TrackId> =
                     queued_tracks(&self.queue).map(|t| t.id.clone()).collect();
                 self.announced.retain(|id| queued.contains(id));
-                // Download the current track first, then prefetch the rest in order.
+                // A track that leaves the queue gets fresh attempts if it comes back.
+                self.failures.retain(|id, _| queued.contains(id));
                 let mut out = Vec::new();
                 for track in queued_tracks(&self.queue) {
-                    if self.requested.insert(track.id.clone()) {
-                        out.push(PeerEffect::Download(track.clone()));
-                    } else if self.available.contains(&track.id)
-                        && self.announced.insert(track.id.clone())
+                    if self.available.contains(&track.id) && self.announced.insert(track.id.clone())
                     {
                         out.push(PeerEffect::ToLeader(Message::Ready {
                             track: track.id.clone(),
                         }));
                     }
                 }
+                out.extend(self.next_download(now));
                 out
             }
             Message::Pong { sent_at, host_time } => {
@@ -102,19 +183,59 @@ impl Peer {
         }
     }
 
-    pub fn download_finished(&mut self, track: TrackId) -> Vec<PeerEffect> {
+    pub fn download_finished(&mut self, track: TrackId, now: LocalMs) -> Vec<PeerEffect> {
+        self.end_download(&track);
+        self.failures.remove(&track);
         self.available.insert(track.clone());
+        let mut out = Vec::new();
         let queued = queued_tracks(&self.queue).any(|t| t.id == track);
         if queued && self.announced.insert(track.clone()) {
-            vec![PeerEffect::ToLeader(Message::Ready { track })]
-        } else {
-            vec![] // announced when it is queued again
+            out.push(PeerEffect::ToLeader(Message::Ready { track }));
+        } // else: announced when it is queued again
+        out.extend(self.next_download(now));
+        out
+    }
+
+    /// The download failed: retry it later (see [`DOWNLOAD_RETRY_DELAYS_MS`]) and move on
+    /// to the next track meanwhile.
+    pub fn download_failed(&mut self, track: TrackId, now: LocalMs) -> Vec<PeerEffect> {
+        self.end_download(&track);
+        if queued_tracks(&self.queue).any(|t| t.id == track) {
+            let count = self.failures.get(&track).map_or(0, |f| f.count) + 1;
+            let retry_at = retry_delay(count).map(|d| now + d);
+            self.failures.insert(track, Failure { count, retry_at });
         }
+        self.next_download(now).into_iter().collect()
+    }
+
+    fn end_download(&mut self, track: &TrackId) {
+        if self.downloading.as_ref() == Some(track) {
+            self.downloading = None;
+        }
+    }
+
+    /// Starts the first queued track that is missing and not waiting for a retry, unless a
+    /// download is already running.
+    fn next_download(&mut self, now: LocalMs) -> Option<PeerEffect> {
+        if self.downloading.is_some() {
+            return None;
+        }
+        let track = queued_tracks(&self.queue)
+            .find(|t| {
+                !self.available.contains(&t.id)
+                    && self
+                        .failures
+                        .get(&t.id)
+                        .is_none_or(|f| f.retry_at.is_some_and(|at| at <= now))
+            })?
+            .clone();
+        self.downloading = Some(track.id.clone());
+        Some(PeerEffect::Download(track))
     }
 
     /// Call regularly (e.g. every 50 ms) with the position the player reports.
     pub fn tick(&mut self, now: LocalMs, observed_position: Option<i64>) -> Vec<PeerEffect> {
-        let mut out = Vec::new();
+        let mut out: Vec<PeerEffect> = self.next_download(now).into_iter().collect();
         if now >= self.next_ping_at {
             out.push(PeerEffect::ToLeader(Message::Ping { sent_at: now }));
             let interval = if self.clock.is_settled() {
@@ -135,9 +256,11 @@ impl Peer {
             .filter(|np| self.available.contains(&np.item.track.id))
             .map(|np| {
                 // Waiting for the start: preload paused at 0 so starting is instant.
-                let expected = np
-                    .anchor
-                    .map_or(Expected::Hold(0), |a| a.expected(host_now));
+                // Output latency: act as if it were that much later, so this peer starts (and
+                // stays) that far ahead. Holds are unaffected: a paused position is a position.
+                let expected = np.anchor.map_or(Expected::Hold(0), |a| {
+                    a.expected(host_now + self.output_latency_ms)
+                });
                 (np.item.track.id.clone(), expected)
             });
         let Some((track, expected)) = target else {
@@ -157,26 +280,38 @@ impl Peer {
             self.loaded = Some(track);
             self.paused = hold;
             self.last_seek_at = Some(now);
+            self.resync = false;
             return out;
         }
-        if self.paused != hold {
-            out.push(PeerEffect::Player(PlayerCmd::SetPaused(hold)));
-            self.paused = hold;
+        let pausing = hold && !self.paused;
+        let starting = !hold && self.paused;
+        if pausing {
+            out.push(PeerEffect::Player(PlayerCmd::SetPaused(true)));
         }
         if let Some(observed) = observed_position {
-            let tolerance = if hold {
+            let tolerance = if hold || self.resync {
                 HOLD_TOLERANCE_MS
+            } else if starting {
+                LATE_START_MS
             } else {
                 DRIFT_THRESHOLD_MS
             };
-            let cooled_down = self
-                .last_seek_at
-                .is_none_or(|t| now - t >= SEEK_COOLDOWN_MS);
+            // Seeks right before starting are inaudible; after a latency change, wanted.
+            let cooled_down = starting
+                || self.resync
+                || self
+                    .last_seek_at
+                    .is_none_or(|t| now - t >= SEEK_COOLDOWN_MS);
             if (observed - position).abs() > tolerance && cooled_down {
                 out.push(PeerEffect::Player(PlayerCmd::Seek(position)));
                 self.last_seek_at = Some(now);
             }
+            self.resync = false;
         }
+        if starting {
+            out.push(PeerEffect::Player(PlayerCmd::SetPaused(false)));
+        }
+        self.paused = hold;
         out
     }
 }
@@ -189,4 +324,70 @@ fn queued_tracks(queue: &QueueState) -> impl Iterator<Item = &TrackRef> {
         .map(|np| &np.item)
         .chain(&queue.upcoming)
         .map(|item| &item.track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_then_give_up() {
+        let delays: Vec<_> = (0..=5).map(retry_delay).collect();
+        assert_eq!(
+            delays,
+            [None, Some(2_000), Some(5_000), Some(15_000), None, None]
+        );
+    }
+
+    #[test]
+    fn downloads_run_one_at_a_time_in_queue_order_and_skip_tracks_waiting_to_retry() {
+        use crate::protocol::{NowPlaying, QueueItem};
+        let item = |id: &str| QueueItem {
+            track: TrackRef {
+                id: TrackId(id.into()),
+                url: format!("https://example.com/{id}"),
+                title: id.into(),
+                duration_ms: Some(1_000),
+            },
+            added_by: PeerId("ana".into()),
+        };
+        let downloads = |fx: &[PeerEffect]| -> Vec<String> {
+            fx.iter()
+                .filter_map(|e| match e {
+                    PeerEffect::Download(t) => Some(t.id.0.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let id = |s: &str| TrackId(s.into());
+
+        let mut peer = Peer::new(0);
+        let queue = QueueState {
+            version: 1,
+            now_playing: Some(NowPlaying {
+                item: item("a"),
+                anchor: None,
+            }),
+            upcoming: vec![item("b"), item("c")],
+        };
+        assert_eq!(downloads(&peer.handle(Message::Queue(queue), 0)), ["a"]);
+        assert_eq!(peer.download_status(&id("a")), DownloadStatus::Downloading);
+        assert_eq!(peer.download_status(&id("b")), DownloadStatus::Queued);
+
+        // `a` fails: `b` goes next while `a` waits 2 s.
+        assert_eq!(downloads(&peer.download_failed(id("a"), 100)), ["b"]);
+        let fx = peer.download_finished(id("b"), 1_000);
+        assert_eq!(downloads(&fx), ["c"]);
+        assert!(fx.contains(&PeerEffect::ToLeader(Message::Ready { track: id("b") })));
+        assert_eq!(
+            peer.download_status(&id("a")),
+            DownloadStatus::Retrying { failures: 1 }
+        );
+        assert_eq!(
+            downloads(&peer.download_finished(id("c"), 1_500)),
+            [] as [&str; 0]
+        );
+        assert_eq!(downloads(&peer.tick(2_000, None)), [] as [&str; 0]);
+        assert_eq!(downloads(&peer.tick(2_100, None)), ["a"]);
+    }
 }
