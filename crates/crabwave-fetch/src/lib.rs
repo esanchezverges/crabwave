@@ -24,7 +24,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// `ytsearch1:`. Never the generic extractor, which fetches any page a redirect points to.
 pub const EXTRACTORS: &str = "youtube,youtube:search,soundcloud,bandcamp";
 
-/// Largest file yt-dlp may download (`--max-filesize`). A 30 min track is ~30 MB of opus.
+/// `--max-filesize`. A 30 min track is ~30 MB of opus. Not a hard cap: yt-dlp enforces it
+/// only when the server announces a size; the duration limit and [`Limits`] bound the rest.
 pub const MAX_FILE_SIZE: &str = "50M";
 /// The cache is trimmed to this size after each download (oldest files first; queued
 /// tracks are kept). See [`Cache::evict`].

@@ -15,6 +15,7 @@ what each side sees.
 |---|---|---|
 | `chat` | `from`, `text` | Relayed to everyone. Leader **replaces `from`** with the real sender, sanitizes `text` (see Rules) and truncates it to 1000 chars. Rate-limited per peer (token bucket: bursts of 5, then 1 per second, `CHAT_BURST` / `CHAT_INTERVAL_MS`); excess is dropped and the sender gets one `notice` per flood. |
 | `add` | `track: TrackRef` | Appended to `upcoming`. The *requesting peer* resolves the query (yt-dlp) first, so the leader does no I/O. Dropped if invalid (see Limits) or if `upcoming` already holds 32 tracks. |
+| | | `add`, `skip`, `pause` and `resume` are rate-limited per peer together (bursts of 5, then 1 per second, `REQUEST_BURST` / `REQUEST_INTERVAL_MS`): each one sends the whole queue to everyone. Excess is dropped and the sender gets one `notice` per flood. |
 | `skip` | | Advance to the next track (or stop if none). |
 | `pause` | | Freeze the anchor at the current position. |
 | `resume` | | Re-anchor at `now + 500 ms`. |
@@ -73,7 +74,7 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
 | what | limit |
 |---|---|
 | `upcoming` | 32 tracks (`MAX_UPCOMING`) |
-| `TrackRef.id` | 1–64 bytes of printable ASCII, otherwise the `add` is dropped |
+| `TrackRef.id` | 1–64 bytes of printable ASCII, starting with `youtube:`, `soundcloud:` or `bandcamp:` (`link::ALLOWED_ID_PREFIXES`), otherwise the `add` is dropped |
 | `TrackRef.url` | 1–512 bytes of printable ASCII, and an allowed link: `https://` on YouTube (`youtube.com`, `www.`/`m.`/`music.youtube.com`, `youtu.be`), SoundCloud (`soundcloud.com`, `www.`/`m.`) or Bandcamp (`bandcamp.com`, `<artist>.bandcamp.com`), with no userinfo, port, IP literal or punycode (`link::ALLOWED_HOSTS`). Otherwise the `add` is dropped |
 | `TrackRef.duration_ms` | required, 1 ms to 30 min (`MAX_TRACK_MS`): no live streams. Otherwise the `add` is dropped |
 | `TrackRef.title` | sanitized, truncated to 100 chars |
