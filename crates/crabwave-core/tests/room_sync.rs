@@ -487,3 +487,29 @@ fn the_next_track_downloads_while_the_current_one_plays_so_skip_is_instant() {
     assert!(sim.position("host").unwrap() > 0, "should already play");
     assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
 }
+
+#[test]
+fn a_track_leaving_the_queue_cancels_its_download_and_frees_the_slot() {
+    let mut sim = room();
+    add(&mut sim, "ana", "first", 300_000);
+    add(&mut sim, "ana", "second", 300_000);
+    // ben takes 5 s per download; skip `first` while ben is still fetching it.
+    sim.run_for(1_000);
+    assert_eq!(
+        sim.peer("ben").download_status(&TrackId("first".into())),
+        DownloadStatus::Downloading
+    );
+    sim.send("host", Message::Skip);
+    sim.run_for(500);
+
+    assert_eq!(sim.cancelled_downloads("ben"), [TrackId("first".into())]);
+    assert_eq!(
+        sim.peer("ben").download_status(&TrackId("second".into())),
+        DownloadStatus::Downloading,
+        "the next track starts at once instead of waiting for the skipped one"
+    );
+    sim.run_for(8_000);
+    assert_eq!(sim.now_playing(), tid("second"));
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+    assert_eq!(sim.max_parallel_downloads("ben"), 1);
+}

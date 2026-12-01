@@ -505,7 +505,7 @@ pub(crate) mod tests {
         QueueItem {
             track: TrackRef {
                 id: TrackId(id.into()),
-                url: format!("https://example.com/{id}"),
+                url: format!("https://www.youtube.com/watch?v={id}"),
                 title: id.into(),
                 duration_ms: Some(61_000),
             },

@@ -43,7 +43,7 @@ impl Default for PeerSpec {
 pub fn track(id: &str, duration_ms: i64) -> TrackRef {
     TrackRef {
         id: TrackId(id.into()),
-        url: format!("https://example.com/{id}"),
+        url: format!("https://www.youtube.com/watch?v={id}"),
         title: id.into(),
         duration_ms: Some(duration_ms),
     }
@@ -110,6 +110,8 @@ struct SimPeer {
     fail_plan: HashMap<TrackId, u32>,
     /// Downloads started, per track.
     attempts: HashMap<TrackId, u32>,
+    /// Downloads cancelled, in order.
+    cancelled: Vec<TrackId>,
     /// Downloads in flight now, and the most ever at once.
     active: usize,
     max_active: usize,
@@ -123,6 +125,7 @@ impl SimPeer {
             player: FakePlayer::new(spec.playback_rate),
             fail_plan: HashMap::new(),
             attempts: HashMap::new(),
+            cancelled: Vec::new(),
             active: 0,
             max_active: 0,
         }
@@ -233,6 +236,11 @@ impl Sim {
     pub fn download_attempts(&self, name: &str, track: &str) -> u32 {
         let p = &self.peers[&id(name)];
         p.attempts.get(&TrackId(track.into())).copied().unwrap_or(0)
+    }
+
+    /// Downloads `name` cancelled, in order.
+    pub fn cancelled_downloads(&self, name: &str) -> Vec<TrackId> {
+        self.peers[&id(name)].cancelled.clone()
     }
 
     /// The most downloads `name` ever ran at once.
@@ -377,6 +385,13 @@ impl Sim {
                         track: track.id,
                         ok,
                     });
+                }
+                PeerEffect::CancelDownload(track) => {
+                    let before = self.downloads.len();
+                    self.downloads
+                        .retain(|d| !(d.peer == *peer && d.track == track));
+                    p.active -= before - self.downloads.len();
+                    p.cancelled.push(track);
                 }
                 PeerEffect::Player(cmd) => p.player.apply(cmd, t),
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
