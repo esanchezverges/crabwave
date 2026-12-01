@@ -86,6 +86,10 @@ skip starts it after `START_LEAD_MS` instead of waiting for downloads (unless th
 outruns the downloads). The client runs each `PeerEffect::Download` as its own task and
 reports back with `download_finished` / `download_failed`.
 
+`crabwave-fetch` kills yt-dlp and reports a failure when a download stalls (no new bytes in
+the cache for 60 s, counting from the start) or runs past 15 minutes (`fetch::Limits`), so a
+hung yt-dlp can't hold the download slot forever.
+
 A failed download is retried after 2 s, 5 s and 15 s (`DOWNLOAD_RETRY_DELAYS_MS`), then given
 up. While a track waits for a retry, later tracks keep downloading. A track that leaves the
 queue and is queued again gets fresh attempts. `Peer::download_status` feeds the queue pane:
@@ -117,7 +121,8 @@ WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[i
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
 handshake, dedupe, spoofing, leaving, rogue connections, and connection status (direct, with RTT).
 
-End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output), `!add` a track in one pane, and read
+End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output; it
+prints the tmux session to attach to), `!add` a track in one pane, and read
 each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one
 machine stay within a few ms of each other; a late joiner within ~30 ms.
 
