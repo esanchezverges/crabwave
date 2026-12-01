@@ -54,19 +54,27 @@ fn assert_near(actual: i64, expected: i64, tolerance: i64) {
     );
 }
 
-#[tokio::test]
-async fn load_seek_pause_and_stop() -> Result<()> {
+/// False (and the test should return) if mpv is missing and allowed to be.
+fn have_mpv() -> bool {
     if std::process::Command::new(crabwave_mpv::program())
         .arg("--version")
         .output()
-        .is_err()
+        .is_ok()
     {
-        // CI sets this so a missing mpv fails loudly instead of skipping.
-        assert!(
-            std::env::var_os("CRABWAVE_REQUIRE_MPV").is_none(),
-            "mpv not installed"
-        );
-        eprintln!("skipping: mpv not installed");
+        return true;
+    }
+    // CI sets this so a missing mpv fails loudly instead of skipping.
+    assert!(
+        std::env::var_os("CRABWAVE_REQUIRE_MPV").is_none(),
+        "mpv not installed"
+    );
+    eprintln!("skipping: mpv not installed");
+    false
+}
+
+#[tokio::test]
+async fn load_seek_pause_and_stop() -> Result<()> {
+    if !have_mpv() {
         return Ok(());
     }
     let dir = scratch_dir("mpv");
@@ -99,5 +107,61 @@ async fn load_seek_pause_and_stop() -> Result<()> {
 
     mpv.quit().await;
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// Files from other peers are played as media, never followed to other files or URLs.
+#[tokio::test]
+async fn references_inside_files_are_not_followed() -> Result<()> {
+    if !have_mpv() {
+        return Ok(());
+    }
+    let dir = scratch_dir("refs");
+    let wav = dir.join("tone.wav");
+    write_wav(&wav, 10)?;
+    // What a hostile "audio" file could be: a playlist pointing elsewhere.
+    let playlist = dir.join("evil.webm");
+    std::fs::write(&playlist, format!("#EXTM3U\n{}\n", wav.display()))?;
+    let edl = dir.join("evil2.webm");
+    std::fs::write(&edl, format!("# mpv EDL v0\n{},0,5\n", wav.display()))?;
+
+    let (mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
+    for file in [&playlist, &edl] {
+        mpv.load(file, 0, false).await?;
+        sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            mpv.position_ms().await?,
+            None,
+            "{} was followed to the WAV",
+            file.display()
+        );
+    }
+    // The real file still plays.
+    mpv.load(&wav, 0, false).await?;
+    wait_for_position(&mpv).await?;
+    mpv.quit().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// The IPC channel leaves nothing in the filesystem for another user to find or squat.
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_uses_no_socket_file() -> Result<()> {
+    if !have_mpv() {
+        return Ok(());
+    }
+    let sockets = || -> Vec<String> {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("crabwave-mpv-{}-", std::process::id())))
+            .collect()
+    };
+    let (mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
+    assert_eq!(mpv.position_ms().await?, None, "IPC works");
+    assert!(sockets().is_empty(), "{:?}", sockets());
+    mpv.quit().await;
     Ok(())
 }

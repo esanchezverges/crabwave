@@ -1,5 +1,5 @@
-//! Drives an mpv process over its JSON IPC channel: a Unix socket, or a named
-//! pipe on Windows (see the `ipc` module).
+//! Drives an mpv process over its JSON IPC channel: an inherited socket pair on Unix, or a
+//! randomly named pipe on Windows (see the `ipc` module).
 //!
 //! One `Mpv` owns one child process started with `--idle`, so it stays alive
 //! between tracks. Commands are matched to replies by `request_id`; unsolicited
@@ -12,16 +12,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use crabwave_core::player::PlayerCmd;
 use crabwave_core::protocol::TrackId;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, WriteHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, WriteHalf,
+};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest IPC line read from mpv; longer ones are skipped. Replies and events used here
+/// are tiny, so this only bounds memory.
+const MAX_IPC_LINE: usize = 64 * 1024;
 
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
@@ -39,29 +43,35 @@ pub struct Mpv {
     writer: Mutex<WriteHalf<ipc::Stream>>,
     pending: Pending,
     next_id: AtomicU64,
-    address: String,
 }
 
 impl Mpv {
     /// Starts a private mpv instance. Pass `["--ao=null"]` in `extra_args` for silent tests.
     pub async fn spawn(extra_args: &[&str]) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>)> {
-        let address = ipc::new_address();
-        ipc::cleanup(&address);
-        let mut child = Command::new(program())
+        let mut command = Command::new(program());
+        command
             .args(["--idle=yes", "--no-video", "--no-terminal", "--no-config"])
             // Own entry in the system volume mixer, so per-app settings saved for the
             // user's regular mpv (volume, balance) don't apply to crabwave.
             .arg("--audio-client-name=crabwave")
-            .arg(format!("--input-ipc-server={address}"))
-            .args(extra_args)
+            // Files come from other peers' links: play them as media only. No yt-dlp hook,
+            // no references to other files/URLs (EDL, playlists, .cue, ...).
+            .args([
+                "--ytdl=no",
+                "--access-references=no",
+                "--load-unsafe-playlists=no",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        let endpoint = ipc::Endpoint::prepare(&mut command)?;
+        command.args(extra_args);
+        let mut child = command
             .spawn()
             .context("could not start mpv (run `crabwave doctor`)")?;
 
-        let stream = connect(&address, &mut child).await?;
+        let stream = endpoint.connect(&mut child).await?;
         let (read, write) = tokio::io::split(stream);
         let pending = Pending::default();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -72,7 +82,6 @@ impl Mpv {
             writer: Mutex::new(write),
             pending,
             next_id: AtomicU64::new(1),
-            address,
         };
         Ok((mpv, events_rx))
     }
@@ -169,7 +178,6 @@ impl Mpv {
     pub async fn quit(mut self) {
         let _ = self.raw(json!(["quit"])).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        ipc::cleanup(&self.address);
         // kill_on_drop handles an mpv that ignored `quit`.
     }
 }
@@ -183,31 +191,15 @@ fn secs(ms: i64) -> String {
     format!("{:.3}", ms as f64 / 1000.0)
 }
 
-/// Waits for mpv to create its IPC endpoint and connects to it.
-async fn connect(address: &str, child: &mut Child) -> Result<ipc::Stream> {
-    let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            bail!("mpv exited during startup ({status})");
-        }
-        match ipc::open(address).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) if tokio::time::Instant::now() >= deadline => {
-                return Err(e).context("timed out connecting to mpv's IPC endpoint");
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-}
-
 async fn read_loop(
     read: impl AsyncRead + Unpin,
     pending: Pending,
     events: mpsc::UnboundedSender<MpvEvent>,
 ) {
-    let mut lines = BufReader::new(read).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+    let mut read = BufReader::new(read);
+    let mut line = Vec::new();
+    while let Ok(Some(())) = read_line(&mut read, &mut line).await {
+        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         if let Some(id) = msg.get("request_id").and_then(Value::as_u64)
@@ -234,47 +226,166 @@ async fn read_loop(
     pending.lock().unwrap().clear();
 }
 
-/// Platform-specific IPC: mpv's `--input-ipc-server` is a Unix socket path on
-/// Unix and a named pipe (`\\.\pipe\...`) on Windows.
+/// Reads the next line into `line` (without the newline), skipping lines longer than
+/// [`MAX_IPC_LINE`]. `None` at the end of the stream.
+async fn read_line(
+    read: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<()>> {
+    loop {
+        line.clear();
+        let mut too_long = false;
+        loop {
+            let limit = (MAX_IPC_LINE + 1).saturating_sub(line.len()) as u64;
+            let n = (&mut *read).take(limit).read_until(b'\n', line).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if line.last() == Some(&b'\n') {
+                break;
+            }
+            if line.len() > MAX_IPC_LINE {
+                too_long = true; // keep reading to the newline, dropping what comes
+                line.clear();
+            }
+        }
+        if !too_long {
+            line.pop();
+            return Ok(Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlong_ipc_lines_are_skipped() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"a\":1}\n");
+        input.extend(std::iter::repeat_n(b'x', MAX_IPC_LINE * 3));
+        input.extend_from_slice(b"\n{\"b\":2}\nlast");
+        let mut read = BufReader::new(&input[..]);
+        let mut line = Vec::new();
+        let mut lines = Vec::new();
+        while read_line(&mut read, &mut line).await.unwrap().is_some() {
+            assert!(line.len() <= MAX_IPC_LINE);
+            lines.push(String::from_utf8(line.clone()).unwrap());
+        }
+        // mpv ends every line with a newline: an unterminated tail is dropped.
+        assert_eq!(lines, [r#"{"a":1}"#, r#"{"b":2}"#]);
+    }
+}
+
+/// Platform-specific IPC with no address another local user (or program) could predict or
+/// claim first. Unix: a socket pair, one end inherited by mpv (`--input-ipc-client=fd://N`),
+/// so nothing appears in the filesystem. Windows (no fd passing in mpv): a named pipe with a
+/// random 128-bit name.
 mod ipc {
-    use std::io;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use anyhow::{Context, Result};
+    use tokio::process::{Child, Command};
 
     #[cfg(unix)]
     pub type Stream = tokio::net::UnixStream;
     #[cfg(windows)]
     pub type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
 
-    /// A fresh address, unique per process and per mpv instance.
-    pub fn new_address() -> String {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "crabwave-mpv-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        #[cfg(unix)]
-        return std::env::temp_dir()
-            .join(format!("{name}.sock"))
-            .to_string_lossy()
-            .into_owned();
-        #[cfg(windows)]
-        return format!(r"\\.\pipe\{name}");
+    #[cfg(unix)]
+    pub struct Endpoint {
+        ours: std::os::unix::net::UnixStream,
+        /// mpv's end: open until mpv is spawned, then closed here.
+        theirs: std::os::unix::net::UnixStream,
     }
 
-    pub async fn open(address: &str) -> io::Result<Stream> {
-        #[cfg(unix)]
-        return tokio::net::UnixStream::connect(address).await;
-        // Not found / busy until mpv has created the pipe: the caller retries.
-        #[cfg(windows)]
-        return tokio::net::windows::named_pipe::ClientOptions::new().open(address);
+    #[cfg(unix)]
+    impl Endpoint {
+        pub fn prepare(command: &mut Command) -> Result<Self> {
+            use std::os::fd::AsRawFd;
+            let (ours, theirs) =
+                std::os::unix::net::UnixStream::pair().context("creating mpv's IPC socket")?;
+            let fd = theirs.as_raw_fd();
+            command.arg(format!("--input-ipc-client=fd://{fd}"));
+            // SAFETY: runs in the forked child before exec; fcntl is async-signal-safe.
+            // Rust opens sockets close-on-exec: clear it so mpv inherits its end.
+            unsafe {
+                command.pre_exec(move || {
+                    use std::io;
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Ok(Self { ours, theirs })
+        }
+
+        pub async fn connect(self, _child: &mut Child) -> Result<Stream> {
+            drop(self.theirs);
+            self.ours.set_nonblocking(true)?;
+            Ok(Stream::from_std(self.ours)?)
+        }
     }
 
-    /// Removes a stale socket file. Named pipes vanish on their own.
-    pub fn cleanup(address: &str) {
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(address);
-        #[cfg(windows)]
-        let _ = address;
+    #[cfg(windows)]
+    pub struct Endpoint {
+        address: String,
+    }
+
+    #[cfg(windows)]
+    impl Endpoint {
+        pub fn prepare(command: &mut Command) -> Result<Self> {
+            let address = format!(r"\\.\pipe\crabwave-mpv-{}", random_hex());
+            command.arg(format!("--input-ipc-server={address}"));
+            Ok(Self { address })
+        }
+
+        /// Waits for mpv to create the pipe, then connects.
+        pub async fn connect(self, child: &mut Child) -> Result<Stream> {
+            use std::time::Duration;
+
+            use anyhow::bail;
+
+            const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    bail!("mpv exited during startup ({status})");
+                }
+                // Not found / busy until mpv has created the pipe: retry.
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.address) {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) if tokio::time::Instant::now() >= deadline => {
+                        return Err(e).context("timed out connecting to mpv's IPC pipe");
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }
+    }
+
+    /// 128 random bits as hex, from the OS-seeded keys of std's `RandomState` (no extra
+    /// dependency; unpredictable to other processes, which is all a pipe name needs).
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn random_hex() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        (0..2)
+            .map(|i: u8| {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u8(i);
+                format!("{:016x}", h.finish())
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn random_names_differ() {
+            let (a, b) = (super::random_hex(), super::random_hex());
+            assert_eq!(a.len(), 32);
+            assert_ne!(a, b);
+        }
     }
 }
