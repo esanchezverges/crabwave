@@ -11,8 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::peer::{Peer, PeerEffect};
-use crabwave_core::protocol::{Message, TrackId, TrackRef};
+use crabwave_core::protocol::{Message, PeerId, TrackId, TrackRef, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::Link;
@@ -149,6 +150,11 @@ async fn session(
                         app.show_ticket();
                         None
                     }
+                    Input::Kick(_) if !app.is_host => {
+                        app.error("* only the host can kick");
+                        None
+                    }
+                    Input::Kick(name) => Some(Message::Kick { peer: PeerId(name) }),
                     Input::Help => {
                         app.show_help(input::HELP);
                         None
@@ -165,6 +171,10 @@ async fn session(
                 Some(Message::Roster { peers, host }) => {
                     app.set_host(host);
                     app.set_roster(peers);
+                    vec![]
+                }
+                Some(Message::Notice { text }) => {
+                    app.error(format!("* {}", sanitize_display(&text, MAX_CHAT_LEN)));
                     vec![]
                 }
                 Some(Message::Readiness { track, ready }) => {

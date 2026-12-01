@@ -18,11 +18,66 @@ pub const RESUME_LEAD_MS: i64 = 500;
 /// Start the track anyway if some peer is still downloading after this long.
 pub const READY_TIMEOUT_MS: i64 = 15_000;
 pub const MAX_CHAT_LEN: usize = 1_000;
+/// Chat rate limit per peer: bursts of up to this many messages...
+pub const CHAT_BURST: i64 = 5;
+/// ...then one message per this many ms. Chat beyond that is dropped.
+pub const CHAT_INTERVAL_MS: i64 = 1_000;
+/// Told to a peer whose chat was dropped (once per burst of dropped messages).
+pub const CHAT_THROTTLED: &str = "slow down: chat is limited to about one message per second";
+/// Told to a peer the host removed, just before it is disconnected.
+pub const KICKED: &str = "the host removed you from the room";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LeaderEffect {
-    Send { to: PeerId, msg: Message },
+    Send {
+        to: PeerId,
+        msg: Message,
+    },
     Broadcast(Message),
+    /// Close `peer`'s connection (after sending what is already queued for it). The leader
+    /// already treats it as gone: don't report it back with `peer_left`.
+    Disconnect {
+        peer: PeerId,
+    },
+}
+
+/// A token bucket for one peer's chat, in "ms of credit": each message costs
+/// [`CHAT_INTERVAL_MS`], credit refills 1 per ms up to [`CHAT_BURST`] messages.
+#[derive(Debug, Clone, Copy)]
+struct ChatBucket {
+    credit: i64,
+    at: HostMs,
+    /// Already told the peer to slow down; forgotten once the bucket is full again (the
+    /// peer paused), so a steady flood is warned once, not once per accepted message.
+    warned: bool,
+}
+
+impl ChatBucket {
+    const FULL: i64 = CHAT_BURST * CHAT_INTERVAL_MS;
+
+    fn new(now: HostMs) -> Self {
+        Self {
+            credit: Self::FULL,
+            at: now,
+            warned: false,
+        }
+    }
+
+    /// Takes one message's credit if there is enough.
+    fn take(&mut self, now: HostMs) -> bool {
+        let elapsed = now.saturating_sub(self.at).max(0);
+        self.credit = self.credit.saturating_add(elapsed).min(Self::FULL);
+        self.at = now;
+        if self.credit == Self::FULL {
+            self.warned = false;
+        }
+        if self.credit >= CHAT_INTERVAL_MS {
+            self.credit -= CHAT_INTERVAL_MS;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -36,6 +91,8 @@ pub struct Leader {
     ready: HashMap<TrackId, HashSet<PeerId>>,
     /// Host time at which the current track became current.
     current_since: HostMs,
+    /// Chat rate limit per peer in the room.
+    chat: HashMap<PeerId, ChatBucket>,
 }
 
 impl Leader {
@@ -47,6 +104,7 @@ impl Leader {
             state: QueueState::default(),
             ready: HashMap::new(),
             current_since: 0,
+            chat: HashMap::new(),
         }
     }
 
@@ -79,18 +137,22 @@ impl Leader {
         if !self.peers.contains(peer) {
             return vec![];
         }
-        self.tracking_readiness(|l| {
-            l.peers.remove(peer);
-            // A peer rejoining under the same name has to download again.
-            for set in l.ready.values_mut() {
-                set.remove(peer);
-            }
-            // The departed peer may have been the last one we were waiting for.
-            let changed = l.try_start(now, false);
-            let mut out = vec![l.roster()];
-            out.extend(l.publish_if(changed));
-            out
-        })
+        self.tracking_readiness(|l| l.remove_peer(peer, now))
+    }
+
+    /// `peer_left` without the readiness broadcast (callers track it).
+    fn remove_peer(&mut self, peer: &PeerId, now: HostMs) -> Vec<LeaderEffect> {
+        self.peers.remove(peer);
+        self.chat.remove(peer);
+        // A peer rejoining under the same name has to download again.
+        for set in self.ready.values_mut() {
+            set.remove(peer);
+        }
+        // The departed peer may have been the last one we were waiting for.
+        let changed = self.try_start(now, false);
+        let mut out = vec![self.roster()];
+        out.extend(self.publish_if(changed));
+        out
     }
 
     fn roster(&self) -> LeaderEffect {
@@ -139,6 +201,21 @@ impl Leader {
     fn apply(&mut self, from: &PeerId, msg: Message, now: HostMs) -> Vec<LeaderEffect> {
         let changed = match msg {
             Message::Chat { text, .. } => {
+                let bucket = self
+                    .chat
+                    .entry(from.clone())
+                    .or_insert_with(|| ChatBucket::new(now));
+                if !bucket.take(now) {
+                    if std::mem::replace(&mut bucket.warned, true) {
+                        return vec![];
+                    }
+                    return vec![LeaderEffect::Send {
+                        to: from.clone(),
+                        msg: Message::Notice {
+                            text: CHAT_THROTTLED.into(),
+                        },
+                    }];
+                }
                 // Never trust the sender's claimed `from`. Control chars could inject
                 // terminal escape sequences on other peers; invisible ones spoof text.
                 let text = sanitize_display(&text, MAX_CHAT_LEN);
@@ -180,6 +257,22 @@ impl Leader {
                 }
                 playing
             }
+            Message::Kick { peer } => {
+                if *from != self.host || peer == self.host || !self.peers.contains(&peer) {
+                    return vec![];
+                }
+                let mut out = vec![
+                    LeaderEffect::Send {
+                        to: peer.clone(),
+                        msg: Message::Notice {
+                            text: KICKED.into(),
+                        },
+                    },
+                    LeaderEffect::Disconnect { peer: peer.clone() },
+                ];
+                out.extend(self.remove_peer(&peer, now));
+                return out;
+            }
             Message::Pause => self.pause(now),
             Message::Resume => self.resume(now),
             Message::Ready { track } => {
@@ -196,6 +289,7 @@ impl Leader {
             | Message::Hello { .. }
             | Message::Welcome { .. }
             | Message::Roster { .. }
+            | Message::Notice { .. }
             | Message::Readiness { .. } => false,
         };
         self.publish_if(changed)
@@ -457,6 +551,99 @@ mod tests {
         assert_eq!(anchor(&l), None, "still waiting for the new ana");
         l.handle(&peer("ana"), ready("t"), 40);
         assert!(anchor(&l).is_some());
+    }
+
+    fn chat(l: &mut Leader, from: &str, now: HostMs) -> Vec<LeaderEffect> {
+        l.handle(
+            &peer(from),
+            Message::Chat {
+                from: peer(from),
+                text: "hi".into(),
+            },
+            now,
+        )
+    }
+
+    fn relayed(fx: &[LeaderEffect]) -> bool {
+        matches!(fx, [LeaderEffect::Broadcast(Message::Chat { .. })])
+    }
+
+    fn notice(to: &str, text: &str) -> LeaderEffect {
+        LeaderEffect::Send {
+            to: peer(to),
+            msg: Message::Notice { text: text.into() },
+        }
+    }
+
+    #[test]
+    fn chat_floods_are_cut_to_the_rate_limit() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        for i in 0..CHAT_BURST {
+            assert!(relayed(&chat(&mut l, "ana", i)), "burst message {i}");
+        }
+        // Over the limit: told once, then dropped silently.
+        assert_eq!(chat(&mut l, "ana", 10), vec![notice("ana", CHAT_THROTTLED)]);
+        for t in 11..500 {
+            assert!(chat(&mut l, "ana", t).is_empty());
+        }
+        // Others are not affected.
+        assert!(relayed(&chat(&mut l, "host", 500)));
+        // Credit comes back with time, one message per interval.
+        assert!(relayed(&chat(&mut l, "ana", CHAT_INTERVAL_MS + 10)));
+        assert!(
+            chat(&mut l, "ana", CHAT_INTERVAL_MS + 20).is_empty(),
+            "still the same flood: not warned again"
+        );
+        // A full burst again after a long pause, never more, and a new flood is warned.
+        let later = 100 * CHAT_INTERVAL_MS;
+        let sent = (0..20)
+            .filter(|i| relayed(&chat(&mut l, "ana", later + i)))
+            .count();
+        assert_eq!(sent as i64, CHAT_BURST);
+        let later = 200 * CHAT_INTERVAL_MS;
+        let fx: Vec<_> = (0..=CHAT_BURST)
+            .map(|i| chat(&mut l, "ana", later + i))
+            .collect();
+        assert_eq!(fx.last().unwrap(), &vec![notice("ana", CHAT_THROTTLED)]);
+    }
+
+    #[test]
+    fn chat_limit_survives_hostile_clocks() {
+        let mut l = Leader::new(peer("host"));
+        // Time going backwards or jumping to extremes never panics or grants extra credit.
+        for now in [i64::MAX, 0, i64::MIN, -5, i64::MAX] {
+            chat(&mut l, "host", now);
+        }
+        let sent = (0..20)
+            .filter(|_| relayed(&chat(&mut l, "host", i64::MAX)))
+            .count();
+        assert!(sent as i64 <= CHAT_BURST);
+    }
+
+    #[test]
+    fn only_the_host_can_kick_and_never_itself() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        l.peer_joined(peer("bob"), 0);
+        let kick = |p: &str| Message::Kick { peer: peer(p) };
+        assert!(l.handle(&peer("ana"), kick("bob"), 1).is_empty());
+        assert!(l.handle(&peer("host"), kick("host"), 1).is_empty());
+        assert!(l.handle(&peer("host"), kick("nobody"), 1).is_empty());
+
+        l.handle(&peer("host"), add("t"), 2);
+        l.handle(&peer("bob"), ready("t"), 3);
+        let fx = l.handle(&peer("host"), kick("bob"), 4);
+        assert_eq!(fx[0], notice("bob", KICKED));
+        assert_eq!(fx[1], LeaderEffect::Disconnect { peer: peer("bob") });
+        assert_eq!(fx[2], roster(&["ana", "host"]));
+        assert_eq!(
+            readiness_sent(&fx),
+            [readiness(Some("t"), &[])],
+            "exactly once"
+        );
+        assert!(l.peer_left(&peer("bob"), 5).is_empty(), "already gone");
+        assert!(l.handle(&peer("bob"), add("x"), 6).is_empty());
     }
 
     #[test]

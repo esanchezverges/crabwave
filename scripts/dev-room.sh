@@ -47,7 +47,7 @@ for _ in $(seq 50); do
   # The host prints the ticket before its UI takes over the screen: -a reads the screen
   # saved behind the UI, -J joins the ticket if it wrapped.
   ticket=$( { tmux capture-pane -p -J -t "$session"; tmux capture-pane -p -J -a -t "$session" 2>/dev/null; } \
-    | grep -m1 '^cw1' || true)
+    | grep -m1 '^cw2' || true)
   [ -n "$ticket" ] && break
   sleep 0.2
 done

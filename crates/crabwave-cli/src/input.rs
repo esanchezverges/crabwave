@@ -11,6 +11,8 @@ pub enum Input {
     Queue,
     /// Show the room ticket again.
     Ticket,
+    /// Host only: remove someone from the room.
+    Kick(String),
     Help,
     Quit,
     /// A mistyped command, with what to tell the user. Never sent as chat.
@@ -25,6 +27,7 @@ commands:
   !pause / !resume             pause or resume for everyone
   !queue                       show the queue
   /ticket                      show the room ticket to share
+  /kick <name>                 (host) remove someone from the room
   /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
 
@@ -37,7 +40,11 @@ pub fn parse(line: &str) -> Input {
         "/quit" => return Input::Quit,
         "/ticket" => return Input::Ticket,
         "/help" => return Input::Help,
+        "/kick" => return Input::Invalid("usage: /kick <name>".into()),
         _ => {}
+    }
+    if let Some(name) = line.strip_prefix("/kick ") {
+        return Input::Kick(name.trim().to_owned());
     }
     let Some(command) = line.strip_prefix('!') else {
         return Input::Chat(line.to_owned());
@@ -86,6 +93,8 @@ mod tests {
         assert_eq!(parse("/quit"), Input::Quit);
         assert_eq!(parse("!quit"), Input::Quit);
         assert_eq!(parse("/ticket"), Input::Ticket);
+        assert_eq!(parse("/kick  ana-2 "), Input::Kick("ana-2".into()));
+        assert!(matches!(parse("/kick"), Input::Invalid(_)));
         assert_eq!(parse("!ticket"), Input::Ticket);
         assert_eq!(parse("/help"), Input::Help);
     }

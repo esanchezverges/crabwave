@@ -140,9 +140,11 @@ pub enum Message {
     },
     /// Leader -> peer(s): the authoritative queue.
     Queue(QueueState),
-    /// Joiner -> host, first frame on a connection: the display name it would like.
+    /// Joiner -> host, first frame on a connection: the display name it would like, and the
+    /// room secret from the ticket (32 lowercase hex chars), which the host checks.
     Hello {
         name: String,
+        secret: String,
     },
     /// Host -> joiner, reply to `hello`: the unique id the host assigned.
     Welcome {
@@ -153,6 +155,15 @@ pub enum Message {
     Roster {
         peers: Vec<PeerId>,
         host: PeerId,
+    },
+    /// Host -> leader: remove `peer` from the room. Ignored from anyone but the host.
+    Kick {
+        peer: PeerId,
+    },
+    /// Leader -> one peer: something the room tells only you (e.g. "slow down"). Display it
+    /// sanitized; it changes nothing.
+    Notice {
+        text: String,
     },
     /// Leader -> all: who has the current track downloaded (sorted). Sent on join and
     /// whenever that set or the current track changes; `track` is `None` when nothing plays.

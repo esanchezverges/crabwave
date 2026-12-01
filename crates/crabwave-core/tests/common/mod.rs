@@ -128,6 +128,12 @@ pub struct Sim {
     downloads: Vec<(i64, PeerId, TrackId)>,
     /// (receiver, sender, text)
     pub chat: Vec<(PeerId, PeerId, String)>,
+    /// Connections being closed: (true time the last queued message arrives, peer).
+    closing: Vec<(i64, PeerId)>,
+    /// `Notice`s received: (receiver, text), oldest first. Kept after a peer leaves.
+    notices: Vec<(PeerId, String)>,
+    /// Peers the leader disconnected (kicked), in order.
+    pub disconnected: Vec<PeerId>,
 }
 
 fn id(name: &str) -> PeerId {
@@ -161,6 +167,9 @@ impl Sim {
             in_flight: Vec::new(),
             downloads: Vec::new(),
             chat: Vec::new(),
+            closing: Vec::new(),
+            notices: Vec::new(),
+            disconnected: Vec::new(),
         }
     }
 
@@ -245,12 +254,23 @@ impl Sim {
                         Message::Readiness { track, ready } => {
                             p.readiness = Some((track.clone(), ready.clone()))
                         }
+                        Message::Notice { text } => self.notices.push((to.clone(), text.clone())),
                         _ => {}
                     }
                     let fx = p.peer.handle(m.msg, t + p.spec.clock_offset);
                     self.route_peer(&to, fx);
                 }
             }
+        }
+
+        let (closed, still): (Vec<_>, Vec<_>) = std::mem::take(&mut self.closing)
+            .into_iter()
+            .partition(|(at, _)| *at <= t);
+        self.closing = still;
+        for (_, peer) in closed {
+            self.peers.remove(&peer);
+            self.in_flight
+                .retain(|m| !matches!(&m.dest, Dest::Leader { from } if *from == peer));
         }
 
         let (done, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.downloads)
@@ -281,6 +301,9 @@ impl Sim {
         for e in fx {
             match e {
                 LeaderEffect::Send { to, msg } => {
+                    if self.closing.iter().any(|(_, c)| *c == to) {
+                        continue;
+                    }
                     if let Some(p) = self.peers.get(&to) {
                         let at = self.t + p.spec.latency_ms;
                         self.in_flight.push(InFlight {
@@ -290,8 +313,24 @@ impl Sim {
                         });
                     }
                 }
+                // The network closes the connection once what is queued is sent: messages
+                // already in flight still arrive, nothing after.
+                LeaderEffect::Disconnect { peer } => {
+                    let flushed = self
+                        .in_flight
+                        .iter()
+                        .filter(|m| matches!(&m.dest, Dest::Peer(to) if *to == peer))
+                        .map(|m| m.at)
+                        .max()
+                        .unwrap_or(self.t);
+                    self.closing.push((flushed, peer.clone()));
+                    self.disconnected.push(peer);
+                }
                 LeaderEffect::Broadcast(msg) => {
                     for (to, p) in &self.peers {
+                        if self.closing.iter().any(|(_, c)| c == to) {
+                            continue;
+                        }
                         let at = self.t + p.spec.latency_ms;
                         self.in_flight.push(InFlight {
                             at,
@@ -349,6 +388,20 @@ impl Sim {
     /// The last roster `name` received: (peers, host).
     pub fn roster_seen_by(&self, name: &str) -> Option<(Vec<PeerId>, PeerId)> {
         self.peers[&id(name)].roster.clone()
+    }
+
+    /// Whether `name` is still connected.
+    pub fn connected(&self, name: &str) -> bool {
+        self.peers.contains_key(&id(name))
+    }
+
+    /// The `Notice`s `name` received, oldest first.
+    pub fn notices_seen_by(&self, name: &str) -> Vec<String> {
+        self.notices
+            .iter()
+            .filter(|(to, _)| to.0 == name)
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 
     /// The last readiness `name` received: (track, who has it).

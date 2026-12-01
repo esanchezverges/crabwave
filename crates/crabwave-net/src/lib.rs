@@ -30,7 +30,7 @@ use crate::status::Conns;
 pub use client::join;
 pub use frame::{MAX_FRAME, read_frame, write_frame};
 pub use host::{HostHandle, host};
-pub use key::{SecretKey, default_key_path, load_or_create_key, new_key};
+pub use key::{HostKeys, RoomSecret, Rotate, SecretKey, default_config_dir, load_host_keys};
 pub use names::{MAX_NAME_CHARS, unique_name, validate_name};
 pub use status::{ConnStatus, Path, Remote};
 pub use ticket::Ticket;
@@ -44,6 +44,12 @@ pub const OLD_ALPNS: &[&[u8]] = &[b"crabwave/0"];
 /// Close reason for a joiner speaking an older protocol.
 pub const VERSION_MISMATCH: &str =
     "incompatible crabwave version: this room needs crabwave 0.2 or newer, please upgrade";
+/// Close reason for a joiner whose ticket has another room secret (rotated, or forged).
+pub const WRONG_SECRET: &str = "wrong or old ticket: ask the host for the current one";
+/// Close reason when too many joiners are mid-handshake at once.
+pub const BUSY: &str = "the host is busy, try again in a few seconds";
+/// Told to a connection replaced by a newer one from the same device.
+pub const REPLACED: &str = "you joined again from this device; this older connection was closed";
 /// Close reason when the room already has [`MAX_PEERS`](crabwave_core::protocol::MAX_PEERS) people.
 pub const ROOM_FULL: &str = "the room is full";
 
