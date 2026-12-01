@@ -76,6 +76,13 @@ not a terminal): handy for scripts and `tmux capture-pane`.
 `--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain]`
 opens a host and joiners in tmux, each with its own cache.
 
+## Troubleshooting
+
+- **Sound in only one ear, or too quiet:** your system mixer can remember a volume or
+  balance per app. crabwave shows up there as *crabwave* (pavucontrol, KDE/GNOME sound
+  settings, the Windows volume mixer). Reset its balance to the centre.
+- **A track never starts:** run `crabwave doctor`, and update yt-dlp.
+
 ## Development
 
 ```sh
