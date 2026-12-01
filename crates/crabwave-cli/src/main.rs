@@ -64,6 +64,14 @@ struct RoomArgs {
     /// Line-based output instead of the full-screen UI (also used when not on a terminal).
     #[arg(long)]
     plain: bool,
+    /// Play this many ms ahead of the room, to make up for slow audio output such as
+    /// Bluetooth headphones (~150-250). Change it live with /offset.
+    #[arg(long, value_name = "MS", default_value_t = 0, value_parser = parse_offset)]
+    offset: i64,
+}
+
+fn parse_offset(text: &str) -> Result<i64, String> {
+    input::parse_offset(text)
 }
 
 impl RoomArgs {
@@ -104,6 +112,7 @@ async fn main() -> Result<()> {
                 ticket: ticket.to_string(),
                 is_host: true,
                 plain: room.plain(),
+                offset_ms: room.offset,
             };
             let result = room::run(&mut link, options).await;
             handle.shutdown().await;
@@ -116,6 +125,7 @@ async fn main() -> Result<()> {
                 ticket: ticket.to_string(),
                 is_host: false,
                 plain: room.plain(),
+                offset_ms: room.offset,
             };
             let result = room::run(&mut link, options).await;
             link.leave().await;

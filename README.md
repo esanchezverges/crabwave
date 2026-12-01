@@ -53,7 +53,10 @@ cargo run -- join <ticket> --name ana  # on a friend's machine
 ```
 
 The room opens a full-screen UI: now playing with a progress bar, the queue (with your
-download state: `↓` downloading, `✓` ready), chat and room events, and who's in the room.
+download state: `↓` downloading, `✓` ready, `↻` failed and retrying, `✗` failed), chat and
+room events, and who's in the room. Tracks download one at a time, the next one while the
+current one plays, so skipping is usually instant. A failed download is retried three times
+(after 2, 5 and 15 s).
 Each connection shows **Direct** (peer to peer) or **Relay** (through an iroh relay, when
 the NATs don't allow a direct path) and its round-trip time; the host sees every peer,
 a joiner its link to the host.
@@ -67,17 +70,24 @@ Type to chat, or:
 | `!pause` / `!resume` | pause or resume for everyone |
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
+| `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
 | `!help` | list the commands |
 | `/quit` or Ctrl-C | leave |
 
 Up/Down recall what you typed, PgUp/PgDn scroll the chat. The ticket is also printed before
 the UI starts, so it's still in your terminal after you quit.
 
+**Bluetooth headphones?** They play sound 100–300 ms late, so you'd hear everyone else's
+music slightly ahead of yours. `--offset <ms>` (on `host` or `join`) or `/offset <ms>` in
+the room makes your player run that much ahead: try `/offset 200` and adjust by ear, e.g.
+next to a friend on speakers. 0–1000 ms; it only affects you and shows in the header.
+
 `--plain` keeps the old line-based client (also used automatically when stdin or stdout is
 not a terminal): handy for scripts and `tmux capture-pane`.
 
-`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain]`
-opens a host and joiners in tmux, each with its own cache.
+`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain] [--session NAME]`
+opens a host and joiners in a new tmux session (named `crabwave-dev-<pid>` unless you pick
+one; it prints the name), each with its own cache.
 
 ## Troubleshooting
 

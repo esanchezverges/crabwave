@@ -65,13 +65,44 @@ which prints each new log line once. Ctrl-C and `/quit` leave through the same p
 - **Drift:** each tick, peers compare the player's reported position with the expected one
   and seek if it is more than 250 ms off while playing (20 ms while held), with a 1 s
   cooldown between seeks.
+- **Output latency (`--offset` / `/offset`):** sync aligns what mpv *decodes*, but a slow
+  output (Bluetooth: 100–300 ms) plays it later. A peer with output latency `L` computes its
+  expected position at `host_now + L`, so it starts `L` early and stays `L` ahead while
+  playing; held positions (paused, waiting to start) are not shifted. Changing `L` mid-track
+  re-seeks right away (the jump would otherwise hide under the 250 ms drift threshold). Range
+  0–1000 ms (`MAX_OUTPUT_LATENCY_MS`, below `START_LEAD_MS` so a start still arrives in
+  time). Negative values are refused: playing *behind* only helps someone else's slow output,
+  and they should set their own offset. A resume is scheduled only 500 ms ahead, so a large
+  `L` can make a peer start late; when a held player starts more than `LATE_START_MS`
+  (100 ms) off, it seeks first, while still paused. It's a local setting: nothing goes over the
+  network.
 - **End of track:** the leader advances when position ≥ `duration_ms`.
+
+## Downloads
+
+`Peer` decides what to download, one track at a time, in queue order: the current track
+first, then the next ones. So while a track plays, the next one is being prefetched, and a
+skip starts it after `START_LEAD_MS` instead of waiting for downloads (unless the queue
+outruns the downloads). The client runs each `PeerEffect::Download` as its own task and
+reports back with `download_finished` / `download_failed`.
+
+`crabwave-fetch` kills yt-dlp and reports a failure when a download stalls (no new bytes in
+the cache for 60 s, counting from the start) or runs past 15 minutes (`fetch::Limits`), so a
+hung yt-dlp can't hold the download slot forever. A kill takes yt-dlp's whole process tree
+(ffmpeg too): a process group on Unix, a Job Object on Windows. Each attempt writes into its
+own `.dl-*` directory in the cache and the finished file is renamed into place, so partial
+files (`.part`, `.part-FragN`) are never taken for a track; `Cache::find` also accepts only
+`<stem>.<ext>`.
+
+A failed download is retried after 2 s, 5 s and 15 s (`DOWNLOAD_RETRY_DELAYS_MS`), then given
+up. While a track waits for a retry, later tracks keep downloading. A track that leaves the
+queue and is queued again gets fresh attempts. `Peer::download_status` feeds the queue pane:
+`·` queued, `↓` downloading, `✓` ready, `↻` retrying, `✗` failed.
 
 ## Known limits
 
-- **Output latency differs per device.** Sync aligns what mpv *decodes*, not what reaches
-  your ears. Bluetooth headphones can add 100–300 ms. Fix later with a per-peer manual
-  offset (mpv `audio-delay`), or by subtracting mpv's `ao` latency.
+- **Output latency is set by hand** (`--offset`). mpv's own `ao` latency estimate could
+  fill it in automatically later; whether a value *sounds* right is up to the listener.
 - **mpv `--ao=null` (tests only)** reports the position minus a fake ~180 ms buffer while
   paused after a seek. Real outputs report it exactly. Don't tune `HOLD_TOLERANCE_MS`
   against `--ao=null` numbers.
@@ -84,16 +115,18 @@ which prints each new log line once. Ctrl-C and `/quit` leave through the same p
 ## Testing
 
 `crates/crabwave-core/tests/common` is a deterministic simulated room: per-peer clock
-offset, latency, download time and playback rate, all in one simulated time. Scenarios in
-`tests/room_sync.rs` cover skewed clocks, late join, drift, pause/resume, skip, track end
-and slow downloaders. They run in milliseconds.
+offset, latency, download time (and scripted failures), playback rate and audio output
+latency, all in one simulated time. Scenarios in `tests/room_sync.rs` cover skewed clocks,
+late join, drift, pause/resume, skip, track end, slow downloaders, output latency
+compensation, download retries and prefetching. They run in milliseconds.
 
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
 handshake, dedupe, spoofing, leaving, rogue connections, and connection status (direct, with RTT).
 
-End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output), `!add` a track in one pane, and read
+End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output; it
+prints the tmux session to attach to), `!add` a track in one pane, and read
 each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one
 machine stay within a few ms of each other; a late joiner within ~30 ms.
 
