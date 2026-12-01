@@ -179,7 +179,7 @@ fn name_color(name: &str) -> Color {
     ];
     let hash = name
         .bytes()
-        .fold(0usize, |h, b| h.wrapping_mul(31) + b as usize);
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
     COLORS[hash % COLORS.len()]
 }
 

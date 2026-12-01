@@ -15,12 +15,13 @@ what each side sees.
 |---|---|---|
 | `chat` | `from`, `text` | Relayed to everyone. Leader **replaces `from`** with the real sender, sanitizes `text` (see Rules) and truncates it to 1000 chars. Rate-limited per peer (token bucket: bursts of 5, then 1 per second, `CHAT_BURST` / `CHAT_INTERVAL_MS`); excess is dropped and the sender gets one `notice` per flood. |
 | `add` | `track: TrackRef` | Appended to `upcoming`. The *requesting peer* resolves the query (yt-dlp) first, so the leader does no I/O. Dropped if invalid (see Limits) or if `upcoming` already holds 32 tracks. |
+| | | `add`, `skip`, `pause` and `resume` are rate-limited per peer together (bursts of 5, then 1 per second, `REQUEST_BURST` / `REQUEST_INTERVAL_MS`): each one sends the whole queue to everyone. Excess is dropped and the sender gets one `notice` per flood. |
 | `skip` | | Advance to the next track (or stop if none). |
 | `pause` | | Freeze the anchor at the current position. |
 | `resume` | | Re-anchor at `now + 500 ms`. |
 | `ready` | `track: TrackId` | This peer has the file. A track starts when all peers are ready, or after 15 s. Ignored unless the track is queued; the leader forgets it when the track leaves the queue or the peer leaves the room, so peers send it again if that track is queued again (or after rejoining). |
 | `ping` | `sent_at: LocalMs` | Clock sync request. |
-| `kick` | `peer: PeerId` | **Host only** (ignored from anyone else, and for the host itself): `peer` gets a `notice`, then its connection is closed and everyone gets a new `roster`. Kicked peers can rejoin with the ticket; rotate the secret (`crabwave host --new-secret`) to lock them out. |
+| `kick` | `peer: PeerId` | **Host only** (ignored from anyone else, and for the host itself): `peer` gets a `notice`, then its connection is closed and everyone gets a new `roster`. Kicked peers can rejoin with the ticket. To lock out a hostile ex-member, restart with `crabwave host --new-ticket` (a new secret *and* endpoint id): `--new-secret` keeps the endpoint id, so they could still occupy handshake slots. |
 | `hello` | `name`, `secret` | Handshake only: must be the first frame, and only then. `secret` is the room secret from the ticket (32 lowercase hex chars). |
 
 ## Leader → peer(s)
@@ -59,6 +60,11 @@ track is `now_playing` (a `queue` moving on arrives before the matching `readine
   invisible formatting characters (bidi overrides, zero-width: text spoofing) stripped by the
   leader (`protocol::sanitize_display`). Clients sanitize again before printing, so they don't
   have to trust the host with their terminal.
+- Peers don't trust the host with what they download either: a `queue` with a track that
+  breaks the limits below (link, duration), more than 32 upcoming tracks or a negative
+  position is ignored whole (the user sees one warning, at most once a minute), and each
+  peer checks the link again before running yt-dlp.
+  A `pong` counts only if it echoes the `sent_at` of a ping this peer sent.
 
 ## Limits
 
@@ -68,8 +74,9 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
 | what | limit |
 |---|---|
 | `upcoming` | 32 tracks (`MAX_UPCOMING`) |
-| `TrackRef.id` | 1–64 bytes of printable ASCII, otherwise the `add` is dropped |
-| `TrackRef.url` | 1–512 bytes of printable ASCII, otherwise the `add` is dropped |
+| `TrackRef.id` | 1–64 bytes of printable ASCII, starting with `youtube:`, `soundcloud:` or `bandcamp:` (`link::ALLOWED_ID_PREFIXES`), otherwise the `add` is dropped |
+| `TrackRef.url` | 1–512 bytes of printable ASCII, and an allowed link: `https://` on YouTube (`youtube.com`, `www.`/`m.`/`music.youtube.com`, `youtu.be`), SoundCloud (`soundcloud.com`, `www.`/`m.`) or Bandcamp (`bandcamp.com`, `<artist>.bandcamp.com`), with no userinfo, port, IP literal or punycode (`link::ALLOWED_HOSTS`). Otherwise the `add` is dropped |
+| `TrackRef.duration_ms` | required, 1 ms to 30 min (`MAX_TRACK_MS`): no live streams. Otherwise the `add` is dropped |
 | `TrackRef.title` | sanitized, truncated to 100 chars |
 | chat `text` | sanitized, truncated to 1000 chars |
 | name | 1–32 chars, no control or invisible characters |
@@ -108,7 +115,9 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
     learns it was exposed (and can rotate). A damaged file is an error, never replaced
     silently.
   - `crabwave host --new-secret` replaces `room.secret` (old tickets stop working, the
-    address stays); `--new-ticket` replaces both.
+    address stays); `--new-ticket` replaces both. Against a hostile ex-member, use
+    `--new-ticket`: knowing the endpoint id is enough to hold handshake slots (each for
+    the QUIC handshake plus 3 s), even without the secret.
   - The printed ticket is identical across sessions while the host's home relay (the
     lowest-latency n0 relay) stays the same. If it changes, the new ticket differs but
     **old tickets keep working**: with `presets::N0` the host publishes its current relay
@@ -126,10 +135,12 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
   checks the secret first, then validates the name (trimmed, 1–32 chars, no control or
   invisible formatting characters), makes it unique (`ana`, `ana-2`, ...) and replies
   `welcome { you }`, followed by `queue`, `readiness` and `roster`. Anything else first, or
-  no `hello` within 10 s, closes the connection.
+  no `hello` within 3 s of the QUIC handshake (opening the stream included), closes the
+  connection.
 - **Handshake cap:** at most 16 connections may be between accept and `welcome` at once
   (`MAX_HANDSHAKES`); more are refused at the QUIC level and the joiner says `the host is
-  busy, try again in a few seconds`. Each slot is held for at most the 10 s handshake timeout.
+  busy, try again in a few seconds`. Each slot is held for at most the QUIC handshake (10 s)
+  plus 3 s for `hello`.
 - **One connection per device:** a new connection from an endpoint id that is already in the
   room replaces the old one (which gets a `notice` and is closed), so a reconnecting peer
   gets its name back and one device can't take more than one of the 64 seats.

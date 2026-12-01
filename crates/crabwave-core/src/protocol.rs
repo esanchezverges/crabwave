@@ -18,6 +18,9 @@ pub const MAX_TRACK_ID: usize = 64;
 pub const MAX_URL: usize = 512;
 /// [`TrackRef::title`]: truncated to this many characters.
 pub const MAX_TITLE_CHARS: usize = 100;
+/// [`TrackRef::duration_ms`]: tracks must have a duration, at most this long (live streams
+/// and endless tracks would never finish downloading).
+pub const MAX_TRACK_MS: i64 = 30 * 60 * 1000;
 /// People in a room, the host included. The host turns away joiners beyond this, so a
 /// [`Message::Roster`] or [`Message::Readiness`] always fits in a frame (checked by a test).
 pub const MAX_PEERS: usize = 64;
@@ -57,24 +60,39 @@ pub struct TrackRef {
     pub id: TrackId,
     pub url: String,
     pub title: String,
-    /// Needed for the leader to auto-advance. `None` means "play until skipped".
+    /// Needed for the leader to auto-advance. Required by [`TrackRef::validated`]
+    /// (`None` is a live stream).
     pub duration_ms: Option<i64>,
 }
 
 impl TrackRef {
-    /// Checks a track received from a peer: `None` if the id or url is empty, too long or
-    /// not printable ASCII. The title is [sanitized](sanitize_display) and truncated.
+    /// Checks a track received from a peer: `None` unless [`TrackRef::is_acceptable`]. The
+    /// title is [sanitized](sanitize_display) and truncated.
     pub fn validated(self) -> Option<TrackRef> {
-        let ascii_field = |s: &str, max: usize| {
-            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
-        };
-        if !ascii_field(&self.id.0, MAX_TRACK_ID) || !ascii_field(&self.url, MAX_URL) {
+        if !self.is_acceptable() {
             return None;
         }
         Some(TrackRef {
             title: sanitize_display(&self.title, MAX_TITLE_CHARS),
             ..self
         })
+    }
+
+    /// Whether a room may queue (and every peer download) this track: id and url printable
+    /// ASCII of bounded length, the id from an [allowed extractor](crate::link::is_allowed_id),
+    /// the url an [allowed link](crate::link), and a duration of
+    /// 1 ms to [`MAX_TRACK_MS`]. The title isn't checked: it is sanitized wherever shown.
+    pub fn is_acceptable(&self) -> bool {
+        let ascii_field = |s: &str, max: usize| {
+            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+        };
+        ascii_field(&self.id.0, MAX_TRACK_ID)
+            && crate::link::is_allowed_id(&self.id.0)
+            && ascii_field(&self.url, MAX_URL)
+            && crate::link::is_allowed(&self.url)
+            && self
+                .duration_ms
+                .is_some_and(|d| (1..=MAX_TRACK_MS).contains(&d))
     }
 }
 
@@ -210,10 +228,10 @@ mod tests {
         // `"` doubles when JSON-escaped; 4-byte chars are the largest non-escaped ones.
         let item = QueueItem {
             track: TrackRef {
-                id: TrackId("\"".repeat(MAX_TRACK_ID)),
-                url: "\"".repeat(MAX_URL),
+                id: TrackId(format!("youtube:{}", "\"".repeat(MAX_TRACK_ID - 8))),
+                url: format!("https://youtu.be/{}", "\"".repeat(MAX_URL - 17)),
                 title: "🦀".repeat(MAX_TITLE_CHARS),
-                duration_ms: Some(i64::MIN),
+                duration_ms: Some(MAX_TRACK_MS),
             },
             // Display names: at most 32 chars (crabwave-net), plus a `-NN` suffix.
             added_by: PeerId(format!("{}-99", "🦀".repeat(32))),
@@ -260,7 +278,7 @@ mod tests {
             id: TrackId("youtube:abc".into()),
             url: "https://youtu.be/abc".into(),
             title: "A\u{1b}[2J \u{202E}song".into(),
-            duration_ms: None,
+            duration_ms: Some(1_000),
         };
         assert_eq!(good.clone().validated().unwrap().title, "A[2J song");
         let bad = |f: fn(&mut TrackRef)| {
@@ -271,8 +289,19 @@ mod tests {
         assert!(bad(|t| t.id.0.clear()).is_none());
         assert!(bad(|t| t.id.0 = "a b".into()).is_none());
         assert!(bad(|t| t.id.0 = "x".repeat(MAX_TRACK_ID + 1)).is_none());
+        assert!(bad(|t| t.id.0 = "generic:abc".into()).is_none());
+        assert!(bad(|t| t.id.0 = "bandcampalbum:1".into()).is_none());
         assert!(bad(|t| t.url = "x".repeat(MAX_URL + 1)).is_none());
-        assert!(bad(|t| t.url = "https://ex.com/\n".into()).is_none());
+        assert!(bad(|t| t.url = "https://youtu.be/\n".into()).is_none());
+        // Only allowed links (see `link`).
+        assert!(bad(|t| t.url = "https://example.com/a.mp3".into()).is_none());
+        assert!(bad(|t| t.url = "http://youtu.be/abc".into()).is_none());
+        // A duration is required, and bounded: no live streams or endless tracks.
+        assert!(bad(|t| t.duration_ms = None).is_none());
+        assert!(bad(|t| t.duration_ms = Some(0)).is_none());
+        assert!(bad(|t| t.duration_ms = Some(-5)).is_none());
+        assert!(bad(|t| t.duration_ms = Some(MAX_TRACK_MS + 1)).is_none());
+        assert!(bad(|t| t.duration_ms = Some(MAX_TRACK_MS)).is_some());
         assert!(bad(|t| t.title = "t".repeat(500)).is_some());
     }
 

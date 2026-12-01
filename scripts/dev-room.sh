@@ -3,7 +3,9 @@
 #
 #   scripts/dev-room.sh [joiners=2] [--silent] [--plain] [--session NAME]
 #
-# --silent plays through mpv's null audio output (no sound, timing still real).
+# --silent plays through mpv's null audio output (no sound, timing still real), and gives
+#   each mpv an extra IPC socket, <work dir>/mpv-<pid>.sock, to read `time-pos` from
+#   (crabwave's own IPC channel has no path).
 # --plain runs the line-based client instead of the full-screen UI (easier to grep).
 # --session names the tmux session (default: $CRABWAVE_DEV_SESSION, else crabwave-dev-<pid>,
 # so several rooms can run side by side). An existing session is never touched: the script
@@ -38,7 +40,8 @@ work=$(mktemp -d -t crabwave-dev.XXXXXX)
 path="$PATH"
 if [ "$silent" = 1 ]; then
   mkdir -p "$work/bin"
-  printf '#!/bin/sh\nexec %s --ao=null "$@"\n' "$(command -v mpv)" > "$work/bin/mpv"
+  printf '#!/bin/sh\nexec %s --ao=null --input-ipc-server="%s/mpv-$$.sock" "$@"\n' \
+    "$(command -v mpv)" "$work" > "$work/bin/mpv"
   chmod +x "$work/bin/mpv"
   path="$work/bin:$PATH"
 fi

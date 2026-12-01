@@ -27,12 +27,14 @@ impl ClockSync {
         Self::default()
     }
 
+    /// `host_time` comes from the network: saturating math, so a hostile value can't
+    /// overflow.
     pub fn record(&mut self, sent_at: LocalMs, host_time: HostMs, received_at: LocalMs) {
-        let rtt = received_at - sent_at;
+        let rtt = received_at.saturating_sub(sent_at);
         if rtt < 0 {
             return;
         }
-        let offset = host_time - (sent_at + rtt / 2);
+        let offset = host_time.saturating_sub(sent_at.saturating_add(rtt / 2));
         if self.samples.len() == WINDOW {
             self.samples.pop_front();
         }
@@ -44,7 +46,7 @@ impl ClockSync {
     }
 
     pub fn to_host(&self, local: LocalMs) -> Option<HostMs> {
-        self.offset().map(|o| local + o)
+        self.offset().map(|o| local.saturating_add(o))
     }
 
     /// Enough samples to slow down pinging.
@@ -75,11 +77,15 @@ impl Expected {
 }
 
 impl Anchor {
+    /// Saturating: anchors come from the network.
     pub fn expected(&self, host_now: HostMs) -> Expected {
         if self.paused || host_now < self.at {
             Expected::Hold(self.position_ms)
         } else {
-            Expected::Play(self.position_ms + (host_now - self.at))
+            Expected::Play(
+                self.position_ms
+                    .saturating_add(host_now.saturating_sub(self.at)),
+            )
         }
     }
 
@@ -120,5 +126,20 @@ mod tests {
             paused: true,
         };
         assert_eq!(p.expected(5_000), Expected::Hold(7_000));
+    }
+
+    #[test]
+    fn hostile_values_do_not_overflow() {
+        let mut c = ClockSync::new();
+        c.record(i64::MIN, i64::MAX, 0);
+        c.record(-10, i64::MIN, 10);
+        c.record(0, i64::MAX, 10);
+        assert_eq!(c.to_host(i64::MAX), Some(i64::MAX));
+        let a = Anchor {
+            at: i64::MIN,
+            position_ms: i64::MAX,
+            paused: false,
+        };
+        assert_eq!(a.expected(i64::MAX), Expected::Play(i64::MAX));
     }
 }

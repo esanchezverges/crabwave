@@ -560,6 +560,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crabwave-core",
+ "libc",
  "serde_json",
  "tokio",
 ]
@@ -572,6 +573,7 @@ dependencies = [
  "crabwave-core",
  "data-encoding",
  "iroh",
+ "serde",
  "serde_json",
  "tokio",
 ]

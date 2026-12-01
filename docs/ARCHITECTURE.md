@@ -92,7 +92,51 @@ hung yt-dlp can't hold the download slot forever. A kill takes yt-dlp's whole pr
 (ffmpeg too): a process group on Unix, a Job Object on Windows. Each attempt writes into its
 own `.dl-*` directory in the cache and the finished file is renamed into place, so partial
 files (`.part`, `.part-FragN`) are never taken for a track; `Cache::find` also accepts only
-`<stem>.<ext>`.
+`<stem>.<ext>`. When a track leaves the queue mid-download, `Peer` emits `CancelDownload`
+and the client aborts the task, which kills yt-dlp's tree, so a skip frees the slot at once.
+
+### What a hostile room member can and can't do
+
+Every peer downloads and plays what any member queues, so downloads are locked down:
+
+- **Links:** only `https` links to YouTube, SoundCloud and Bandcamp (`link::ALLOWED_HOSTS`,
+  one list to extend), checked by the leader and again by each peer, including in the
+  queues it receives. A strict parser refuses anything ambiguous (userinfo, ports, IP
+  literals, punycode, backslashes) rather than guessing like a URL library might. Search
+  terms are passed as `ytsearch1:<terms>`, so text that looks like a URL is never fetched.
+  YouTube links are rebuilt as `https://www.youtube.com/watch?v=<id>` before resolving
+  (`link::single_track`), so a video shared from a playlist or radio (`&list=…`) resolves
+  without loading YouTube's playlist extractor; links without a single video are refused.
+- **yt-dlp:** `--ignore-config --no-exec`, run inside the cache dir (a `yt-dlp.conf` in the
+  working directory could otherwise `--exec` anything). Only the extractors of those sites
+  run (`--use-extractors youtube,youtube:search,soundcloud,bandcamp`, `fetch::EXTRACTORS`):
+  never the generic one, which would fetch whatever page a link or redirect leads to.
+  Residual risk: inside an allowed extractor, yt-dlp still follows the site's own
+  redirects and fetches the media URLs the site hands it (e.g. its CDNs), so a peer's IP
+  is visible to those sites, as with any visit.
+- **Size:** the real bounds are the duration (tracks need one, at most 30 min;
+  `--match-filter "!is_live & duration <= 1800"`) and the download timeouts (no progress
+  for 60 s, 15 min in total). `--max-filesize 50M` helps but isn't a hard cap: yt-dlp only
+  enforces it when the server sends a size (not for HLS or chunked downloads).
+- **One entry, the right one:** `--no-playlist --playlist-items 1`, and yt-dlp must print
+  exactly one `extractor:id`, equal to the requested id, or the file is deleted. Track ids
+  must name an allowed extractor (`youtube:`, `soundcloud:`, `bandcamp:`;
+  `link::ALLOWED_ID_PREFIXES`). So nobody can store other audio under a real track's id,
+  not even through a playlist whose second entry is the real video.
+- **Cache:** files are named by the hex of the track id (one name per id, case-safe on
+  Windows). The cache is trimmed to 2 GiB after each download, least recently used first,
+  never touching queued tracks or running downloads; attempt directories untouched for an
+  hour (left by a crash) are deleted.
+- **Floods:** chat and queue requests (`add`, `skip`, `pause`, `resume`) are rate-limited
+  per peer by the leader, since every accepted request sends the whole queue to everyone.
+  The host's own UI never falls behind for good either: it keeps only the latest queue,
+  roster and readiness waiting.
+- **mpv:** `--ytdl=no --access-references=no --load-unsafe-playlists=no`: a downloaded
+  "audio" file that is really a playlist or EDL isn't followed. Its IPC channel has no
+  address to find or squat: an inherited socket pair on Unix (`--input-ipc-client=fd://N`),
+  a pipe with a random 128-bit name on Windows. IPC lines over 64 KiB are skipped.
+- **Display:** every log line is sanitized as it is added, so `--plain` output (which
+  prints raw text) can't carry terminal escapes from titles, chat or yt-dlp's errors.
 
 A failed download is retried after 2 s, 5 s and 15 s (`DOWNLOAD_RETRY_DELAYS_MS`), then given
 up. While a track waits for a retry, later tracks keep downloading. A track that leaves the
@@ -151,8 +195,9 @@ reconnecting, and kicks. An ignored test checks address lookup over the real int
 
 End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output; it
 prints the tmux session to attach to), `!add` a track in one pane, and read
-each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one
-machine stay within a few ms of each other; a late joiner within ~30 ms.
+each mpv's `time-pos` over the extra IPC socket `--silent` gives it (`<work dir>/mpv-<pid>.sock`;
+crabwave's own channel has no path). Peers on one machine stay within a few ms of each
+other; a late joiner within ~30 ms.
 
 ## Milestones
 

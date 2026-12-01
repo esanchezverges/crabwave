@@ -161,7 +161,7 @@ async fn play(query: &str) -> Result<()> {
     let cache = Cache::new(Cache::default_dir())?;
 
     eprintln!("resolving {query:?}…");
-    let track = crabwave_fetch::resolve(query).await?;
+    let track = cache.resolve(query).await?;
     let length = track
         .duration_ms
         .map(clock)

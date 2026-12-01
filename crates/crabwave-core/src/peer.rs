@@ -1,10 +1,10 @@
 //! Per-client logic: mirrors the leader's queue, downloads tracks, keeps the
 //! clock synced and steers the local player to where playback should be.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::player::PlayerCmd;
-use crate::protocol::{LocalMs, Message, PeerId, QueueState, TrackId, TrackRef};
+use crate::protocol::{LocalMs, MAX_UPCOMING, Message, PeerId, QueueState, TrackId, TrackRef};
 use crate::sync::{ClockSync, Expected};
 
 /// While playing, re-seek when the player is further off than this.
@@ -19,6 +19,14 @@ pub const SEEK_COOLDOWN_MS: i64 = 1_000;
 pub const LATE_START_MS: i64 = 100;
 pub const PING_INTERVAL_FAST_MS: i64 = 200;
 pub const PING_INTERVAL_MS: i64 = 2_000;
+/// At most one [`PeerEffect::Warning`] about ignored queues per this long, so a hostile
+/// host can't flood the user with them.
+pub const INVALID_QUEUE_WARNING_INTERVAL_MS: i64 = 60_000;
+/// Shown when a queue from the host is ignored.
+pub const INVALID_QUEUE_WARNING: &str =
+    "ignored an invalid queue from the host (a link or track this client refuses)";
+/// Pings remembered while waiting for their pong; older ones are forgotten.
+const PINGS_IN_FLIGHT: usize = 16;
 /// Largest output latency compensation accepted, below [`crate::leader::START_LEAD_MS`] so a
 /// track start still reaches this peer before it has to start playing.
 pub const MAX_OUTPUT_LATENCY_MS: i64 = 1_000;
@@ -61,7 +69,12 @@ pub enum PeerEffect {
     /// Fetch this track into the local cache, then call [`Peer::download_finished`] or
     /// [`Peer::download_failed`]. Only one download is asked for at a time.
     Download(TrackRef),
+    /// Stop the running download of this track (it left the queue). No report is expected:
+    /// the next [`PeerEffect::Download`] may follow right away.
+    CancelDownload(TrackId),
     Player(PlayerCmd),
+    /// Something to tell the user (fixed text, rate-limited by `Peer`).
+    Warning(&'static str),
     /// A chat line to show in the UI.
     Chat {
         from: PeerId,
@@ -88,6 +101,10 @@ pub struct Peer {
     paused: bool,
     last_seek_at: Option<LocalMs>,
     next_ping_at: LocalMs,
+    /// `sent_at` of pings not answered yet: a pong must echo one of them.
+    pings: VecDeque<LocalMs>,
+    /// When the user was last told about an ignored queue.
+    warned_invalid_queue_at: Option<LocalMs>,
     /// How far ahead of the room this peer plays, to make up for its audio output's
     /// latency (e.g. Bluetooth headphones).
     output_latency_ms: i64,
@@ -108,6 +125,8 @@ impl Peer {
             paused: false,
             last_seek_at: None,
             next_ping_at: now,
+            pings: VecDeque::new(),
+            warned_invalid_queue_at: None,
             output_latency_ms: 0,
             resync: false,
         }
@@ -153,8 +172,20 @@ impl Peer {
     pub fn handle(&mut self, msg: Message, now: LocalMs) -> Vec<PeerEffect> {
         match msg {
             Message::Queue(state) => {
+                // The host is trusted with the queue's order, not with what we download or
+                // play: a queue a leader would never build is dropped whole.
                 if state.version < self.queue.version {
                     return vec![];
+                }
+                if !is_sane(&state) {
+                    let due = self
+                        .warned_invalid_queue_at
+                        .is_none_or(|t| now.saturating_sub(t) >= INVALID_QUEUE_WARNING_INTERVAL_MS);
+                    if !due {
+                        return vec![];
+                    }
+                    self.warned_invalid_queue_at = Some(now);
+                    return vec![PeerEffect::Warning(INVALID_QUEUE_WARNING)];
                 }
                 self.queue = state;
                 let queued: HashSet<TrackId> =
@@ -163,6 +194,9 @@ impl Peer {
                 // A track that leaves the queue gets fresh attempts if it comes back.
                 self.failures.retain(|id, _| queued.contains(id));
                 let mut out = Vec::new();
+                if let Some(id) = self.downloading.take_if(|id| !queued.contains(id)) {
+                    out.push(PeerEffect::CancelDownload(id));
+                }
                 for track in queued_tracks(&self.queue) {
                     if self.available.contains(&track.id) && self.announced.insert(track.id.clone())
                     {
@@ -175,7 +209,11 @@ impl Peer {
                 out
             }
             Message::Pong { sent_at, host_time } => {
-                self.clock.record(sent_at, host_time, now);
+                // Only answers to our own pings: a made-up `sent_at` would fake the RTT.
+                if let Some(i) = self.pings.iter().position(|&t| t == sent_at) {
+                    self.pings.remove(i);
+                    self.clock.record(sent_at, host_time, now);
+                }
                 vec![]
             }
             Message::Chat { from, text } => vec![PeerEffect::Chat { from, text }],
@@ -238,6 +276,10 @@ impl Peer {
         let mut out: Vec<PeerEffect> = self.next_download(now).into_iter().collect();
         if now >= self.next_ping_at {
             out.push(PeerEffect::ToLeader(Message::Ping { sent_at: now }));
+            if self.pings.len() == PINGS_IN_FLIGHT {
+                self.pings.pop_front();
+            }
+            self.pings.push_back(now);
             let interval = if self.clock.is_settled() {
                 PING_INTERVAL_MS
             } else {
@@ -259,7 +301,7 @@ impl Peer {
                 // Output latency: act as if it were that much later, so this peer starts (and
                 // stays) that far ahead. Holds are unaffected: a paused position is a position.
                 let expected = np.anchor.map_or(Expected::Hold(0), |a| {
-                    a.expected(host_now + self.output_latency_ms)
+                    a.expected(host_now.saturating_add(self.output_latency_ms))
                 });
                 (np.item.track.id.clone(), expected)
             });
@@ -302,7 +344,7 @@ impl Peer {
                 || self
                     .last_seek_at
                     .is_none_or(|t| now - t >= SEEK_COOLDOWN_MS);
-            if (observed - position).abs() > tolerance && cooled_down {
+            if observed.saturating_sub(position).saturating_abs() > tolerance && cooled_down {
                 out.push(PeerEffect::Player(PlayerCmd::Seek(position)));
                 self.last_seek_at = Some(now);
             }
@@ -314,6 +356,19 @@ impl Peer {
         self.paused = hold;
         out
     }
+}
+
+/// What a leader can send: at most [`MAX_UPCOMING`] upcoming tracks, every one
+/// [acceptable](TrackRef::is_acceptable) (an allowed link, a bounded duration), and a
+/// non-negative position.
+fn is_sane(queue: &QueueState) -> bool {
+    queue.upcoming.len() <= MAX_UPCOMING
+        && queued_tracks(queue).all(TrackRef::is_acceptable)
+        && queue
+            .now_playing
+            .as_ref()
+            .and_then(|np| np.anchor)
+            .is_none_or(|a| a.position_ms >= 0)
 }
 
 /// The current track, then the upcoming ones, in order.
@@ -339,27 +394,155 @@ mod tests {
         );
     }
 
-    #[test]
-    fn downloads_run_one_at_a_time_in_queue_order_and_skip_tracks_waiting_to_retry() {
-        use crate::protocol::{NowPlaying, QueueItem};
-        let item = |id: &str| QueueItem {
+    use crate::protocol::{Anchor, NowPlaying, QueueItem};
+
+    fn item(id: &str) -> QueueItem {
+        QueueItem {
             track: TrackRef {
-                id: TrackId(id.into()),
-                url: format!("https://example.com/{id}"),
+                id: TrackId(format!("youtube:{id}")),
+                url: format!("https://www.youtube.com/watch?v={id}"),
                 title: id.into(),
                 duration_ms: Some(1_000),
             },
             added_by: PeerId("ana".into()),
+        }
+    }
+
+    fn queue(version: u64, now: &str, upcoming: &[&str]) -> QueueState {
+        QueueState {
+            version,
+            now_playing: Some(NowPlaying {
+                item: item(now),
+                anchor: None,
+            }),
+            upcoming: upcoming.iter().map(|id| item(id)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_queue_no_leader_would_send_is_ignored() {
+        let mut bad_link = queue(1, "a", &[]);
+        bad_link.now_playing.as_mut().unwrap().item.track.url =
+            "https://169.254.169.254/latest/meta-data".into();
+        let mut live = queue(1, "a", &[]);
+        live.upcoming.push(item("b"));
+        live.upcoming[0].track.duration_ms = None;
+        let ids: Vec<String> = (0..=MAX_UPCOMING).map(|i| i.to_string()).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let too_long = queue(1, "a", &ids);
+        let mut negative = queue(1, "a", &[]);
+        negative.now_playing.as_mut().unwrap().anchor = Some(Anchor {
+            at: 0,
+            position_ms: -1,
+            paused: false,
+        });
+        let warning = [PeerEffect::Warning(INVALID_QUEUE_WARNING)];
+        for bad in [bad_link, live, too_long, negative] {
+            let mut peer = Peer::new(0);
+            assert_eq!(peer.handle(Message::Queue(bad), 0), warning);
+            assert_eq!(peer.queue(), &QueueState::default());
+        }
+    }
+
+    #[test]
+    fn extreme_positions_do_not_overflow() {
+        let mut peer = Peer::new(0);
+        peer.tick(0, None);
+        peer.handle(
+            Message::Pong {
+                sent_at: 0,
+                host_time: 0,
+            },
+            0,
+        );
+        let mut q = queue(1, "a", &[]);
+        q.now_playing.as_mut().unwrap().anchor = Some(Anchor {
+            at: i64::MIN,
+            position_ms: i64::MAX,
+            paused: false,
+        });
+        peer.handle(Message::Queue(q), 0);
+        peer.download_finished(TrackId("youtube:a".into()), 0);
+        peer.tick(10, None); // loads
+        for observed in [i64::MIN, -1, i64::MAX] {
+            peer.tick(2_000, Some(observed));
+        }
+    }
+
+    #[test]
+    fn ignored_queues_are_reported_at_most_once_a_minute() {
+        let mut bad = queue(1, "a", &[]);
+        bad.now_playing.as_mut().unwrap().item.track.duration_ms = None;
+        let mut peer = Peer::new(0);
+        let mut warnings_at = Vec::new();
+        for now in (0..150_000).step_by(1_000) {
+            if !peer.handle(Message::Queue(bad.clone()), now).is_empty() {
+                warnings_at.push(now);
+            }
+        }
+        assert_eq!(warnings_at, [0, 60_000, 120_000]);
+    }
+
+    #[test]
+    fn only_pongs_to_our_own_pings_count() {
+        let mut peer = Peer::new(0);
+        peer.tick(100, None); // pings with sent_at 100
+        peer.handle(
+            Message::Pong {
+                sent_at: 50,
+                host_time: 9_999,
+            },
+            120,
+        );
+        assert_eq!(peer.clock_offset(), None, "made-up sent_at");
+        let pong = Message::Pong {
+            sent_at: 100,
+            host_time: 1_110,
         };
+        peer.handle(pong.clone(), 120);
+        assert_eq!(peer.clock_offset(), Some(1_000));
+        // A replayed pong is ignored too.
+        peer.handle(
+            Message::Pong {
+                sent_at: 100,
+                host_time: 50_000,
+            },
+            121,
+        );
+        assert_eq!(peer.clock_offset(), Some(1_000));
+    }
+
+    #[test]
+    fn a_download_is_cancelled_when_its_track_leaves_the_queue() {
+        let mut peer = Peer::new(0);
+        peer.handle(Message::Queue(queue(1, "a", &["b"])), 0);
+        let fx = peer.handle(Message::Queue(queue(2, "b", &[])), 10);
+        assert_eq!(
+            fx,
+            [
+                PeerEffect::CancelDownload(TrackId("youtube:a".into())),
+                PeerEffect::Download(item("b").track)
+            ]
+        );
+        // A late report for the cancelled download changes nothing.
+        assert_eq!(peer.download_failed(TrackId("youtube:a".into()), 20), []);
+        assert_eq!(
+            peer.download_status(&TrackId("youtube:b".into())),
+            DownloadStatus::Downloading
+        );
+    }
+
+    #[test]
+    fn downloads_run_one_at_a_time_in_queue_order_and_skip_tracks_waiting_to_retry() {
         let downloads = |fx: &[PeerEffect]| -> Vec<String> {
             fx.iter()
                 .filter_map(|e| match e {
-                    PeerEffect::Download(t) => Some(t.id.0.clone()),
+                    PeerEffect::Download(t) => Some(t.id.0.trim_start_matches("youtube:").into()),
                     _ => None,
                 })
                 .collect()
         };
-        let id = |s: &str| TrackId(s.into());
+        let id = |s: &str| TrackId(format!("youtube:{s}"));
 
         let mut peer = Peer::new(0);
         let queue = QueueState {

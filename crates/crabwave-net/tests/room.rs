@@ -394,7 +394,11 @@ async fn unfinished_handshakes_are_capped() -> Result<()> {
     // ...so the next joiner is refused at once, with a clear message.
     let err = join_err(&ticket, "ben").await;
     assert!(err.contains(BUSY), "{err}");
-    // Slots free up when they go away (or after the 10 s handshake timeout).
+    // Slots free up after the hello timeout (3 s), even if the connections stay open...
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let cat = join(&ticket, "cat", Network::Localhost).await?;
+    assert_eq!(cat.me, peer("cat"));
+    // ...or as soon as they go away.
     for (ep, _) in idle {
         ep.close().await;
     }

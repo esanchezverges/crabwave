@@ -13,6 +13,9 @@ use crabwave_core::player::PlayerCmd;
 use crabwave_core::protocol::{Message, PeerId, QueueState, TrackId, TrackRef};
 
 pub const STEP_MS: i64 = 10;
+/// Like crabwave-net: a peer with this many messages waiting to be sent is dropped as too
+/// slow.
+pub const SLOW_PEER_OUTBOX: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeerSpec {
@@ -26,6 +29,9 @@ pub struct PeerSpec {
     /// The audio device's latency: sound reaches the ear this long after the player
     /// decodes it (see [`Sim::heard`]). Not known to the peer unless the test tells it.
     pub output_latency_ms: i64,
+    /// The leader's link to this peer, in bytes per ms (1 = 1 kB/s); `None` = unlimited.
+    /// Messages are sent one after another, so a slow link builds up an outbox.
+    pub bandwidth: Option<i64>,
 }
 
 impl Default for PeerSpec {
@@ -36,14 +42,15 @@ impl Default for PeerSpec {
             download_ms: 1_000,
             playback_rate: 1.0,
             output_latency_ms: 0,
+            bandwidth: None,
         }
     }
 }
 
 pub fn track(id: &str, duration_ms: i64) -> TrackRef {
     TrackRef {
-        id: TrackId(id.into()),
-        url: format!("https://example.com/{id}"),
+        id: TrackId(format!("youtube:{id}")),
+        url: format!("https://www.youtube.com/watch?v={id}"),
         title: id.into(),
         duration_ms: Some(duration_ms),
     }
@@ -110,6 +117,8 @@ struct SimPeer {
     fail_plan: HashMap<TrackId, u32>,
     /// Downloads started, per track.
     attempts: HashMap<TrackId, u32>,
+    /// Downloads cancelled, in order.
+    cancelled: Vec<TrackId>,
     /// Downloads in flight now, and the most ever at once.
     active: usize,
     max_active: usize,
@@ -117,6 +126,10 @@ struct SimPeer {
     roster: Option<(Vec<PeerId>, PeerId)>,
     /// Last `Readiness` received: (track, ready peers).
     readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
+    /// When the leader's link to this peer is free to send the next message.
+    link_free_at: i64,
+    /// Most messages ever waiting to be sent to this peer.
+    max_outbox: usize,
 }
 
 impl SimPeer {
@@ -127,10 +140,13 @@ impl SimPeer {
             player: FakePlayer::new(spec.playback_rate),
             fail_plan: HashMap::new(),
             attempts: HashMap::new(),
+            cancelled: Vec::new(),
             active: 0,
             max_active: 0,
             roster: None,
             readiness: None,
+            link_free_at: 0,
+            max_outbox: 0,
         }
     }
 }
@@ -149,6 +165,8 @@ enum Dest {
 
 struct InFlight {
     at: i64,
+    /// When it has left the sender (≤ `at`): before that it is in the sender's outbox.
+    sent: i64,
     dest: Dest,
     msg: Message,
 }
@@ -163,12 +181,16 @@ pub struct Sim {
     downloads: Vec<FakeDownload>,
     /// (receiver, sender, text)
     pub chat: Vec<(PeerId, PeerId, String)>,
+    /// (peer, text)
+    pub warnings: Vec<(PeerId, &'static str)>,
     /// Connections being closed: (true time the last queued message arrives, peer).
     closing: Vec<(i64, PeerId)>,
     /// `Notice`s received: (receiver, text), oldest first. Kept after a peer leaves.
     notices: Vec<(PeerId, String)>,
     /// Peers the leader disconnected (kicked), in order.
     pub disconnected: Vec<PeerId>,
+    /// Peers dropped because their outbox overflowed ([`SLOW_PEER_OUTBOX`]).
+    pub too_slow: Vec<PeerId>,
 }
 
 fn id(name: &str) -> PeerId {
@@ -196,6 +218,8 @@ impl Sim {
             closing: Vec::new(),
             notices: Vec::new(),
             disconnected: Vec::new(),
+            warnings: Vec::new(),
+            too_slow: Vec::new(),
         }
     }
 
@@ -224,6 +248,7 @@ impl Sim {
         let at = self.t + self.peers[&from].spec.latency_ms;
         self.in_flight.push(InFlight {
             at,
+            sent: self.t,
             dest: Dest::Leader { from },
             msg,
         });
@@ -241,13 +266,22 @@ impl Sim {
     /// The next `times` downloads of `track` by `name` fail.
     pub fn fail_downloads(&mut self, name: &str, track: &str, times: u32) {
         let p = self.peers.get_mut(&id(name)).unwrap();
-        p.fail_plan.insert(TrackId(track.into()), times);
+        p.fail_plan
+            .insert(TrackId(format!("youtube:{track}")), times);
     }
 
     /// How many times `name` started downloading `track`.
     pub fn download_attempts(&self, name: &str, track: &str) -> u32 {
         let p = &self.peers[&id(name)];
-        p.attempts.get(&TrackId(track.into())).copied().unwrap_or(0)
+        p.attempts
+            .get(&TrackId(format!("youtube:{track}")))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Downloads `name` cancelled, in order.
+    pub fn cancelled_downloads(&self, name: &str) -> Vec<TrackId> {
+        self.peers[&id(name)].cancelled.clone()
     }
 
     /// The most downloads `name` ever ran at once.
@@ -360,14 +394,7 @@ impl Sim {
                     if self.closing.iter().any(|(_, c)| *c == to) {
                         continue;
                     }
-                    if let Some(p) = self.peers.get(&to) {
-                        let at = self.t + p.spec.latency_ms;
-                        self.in_flight.push(InFlight {
-                            at,
-                            dest: Dest::Peer(to),
-                            msg,
-                        });
-                    }
+                    self.deliver(to, msg);
                 }
                 // The network closes the connection once what is queued is sent: messages
                 // already in flight still arrive, nothing after.
@@ -383,20 +410,59 @@ impl Sim {
                     self.disconnected.push(peer);
                 }
                 LeaderEffect::Broadcast(msg) => {
-                    for (to, p) in &self.peers {
-                        if self.closing.iter().any(|(_, c)| c == to) {
-                            continue;
-                        }
-                        let at = self.t + p.spec.latency_ms;
-                        self.in_flight.push(InFlight {
-                            at,
-                            dest: Dest::Peer(to.clone()),
-                            msg: msg.clone(),
-                        });
+                    let to: Vec<PeerId> = self
+                        .peers
+                        .keys()
+                        .filter(|p| !self.closing.iter().any(|(_, c)| c == *p))
+                        .cloned()
+                        .collect();
+                    for peer in to {
+                        self.deliver(peer, msg.clone());
                     }
                 }
             }
         }
+    }
+
+    /// Queues `msg` from the leader to `to`, through its link's bandwidth and latency. A
+    /// peer whose outbox overflows is dropped, as crabwave-net does.
+    fn deliver(&mut self, to: PeerId, msg: Message) {
+        let t = self.t;
+        let Some(p) = self.peers.get_mut(&to) else {
+            return;
+        };
+        let sent = match p.spec.bandwidth {
+            None => t,
+            Some(bytes_per_ms) => {
+                let size = serde_json::to_vec(&msg).unwrap().len() as i64;
+                let start = p.link_free_at.max(t);
+                p.link_free_at = start + (size + bytes_per_ms - 1) / bytes_per_ms;
+                p.link_free_at
+            }
+        };
+        let waiting = 1 + self
+            .in_flight
+            .iter()
+            .filter(|m| m.sent > t && matches!(&m.dest, Dest::Peer(d) if *d == to))
+            .count();
+        p.max_outbox = p.max_outbox.max(waiting);
+        let at = sent + p.spec.latency_ms;
+        if waiting > SLOW_PEER_OUTBOX {
+            self.too_slow.push(to.clone());
+            self.leave(&to.0);
+            return;
+        }
+        self.in_flight.push(InFlight {
+            at,
+            sent,
+            dest: Dest::Peer(to),
+            msg,
+        });
+    }
+
+    /// Most messages ever waiting in the leader's outbox to `name`.
+    pub fn max_outbox(&self, name: &str) -> usize {
+        self.peers[&id(name)].max_outbox
     }
 
     fn route_peer(&mut self, peer: &PeerId, fx: Vec<PeerEffect>) {
@@ -410,6 +476,7 @@ impl Sim {
                     let at = t + p.spec.latency_ms;
                     self.in_flight.push(InFlight {
                         at,
+                        sent: t,
                         dest: Dest::Leader { from: peer.clone() },
                         msg,
                     });
@@ -432,8 +499,16 @@ impl Sim {
                         ok,
                     });
                 }
+                PeerEffect::CancelDownload(track) => {
+                    let before = self.downloads.len();
+                    self.downloads
+                        .retain(|d| !(d.peer == *peer && d.track == track));
+                    p.active -= before - self.downloads.len();
+                    p.cancelled.push(track);
+                }
                 PeerEffect::Player(cmd) => p.player.apply(cmd, t),
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
+                PeerEffect::Warning(text) => self.warnings.push((peer.clone(), text)),
             }
         }
     }

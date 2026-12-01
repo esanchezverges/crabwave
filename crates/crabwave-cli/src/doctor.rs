@@ -16,8 +16,9 @@ pub async fn run() -> Result<()> {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    let mpv = version(&crabwave_mpv::program()).await;
-    let ytdlp = version(&crabwave_fetch::program()).await;
+    let mpv = version(&crabwave_mpv::program(), &["--no-config"]).await;
+    // No config: a `yt-dlp.conf` in the current directory would otherwise be loaded.
+    let ytdlp = version(&crabwave_fetch::program(), &["--ignore-config"]).await;
     report("mpv", "CRABWAVE_MPV", mpv.as_deref());
     report("yt-dlp", "CRABWAVE_YTDLP", ytdlp.as_deref());
 
@@ -38,8 +39,14 @@ pub async fn run() -> Result<()> {
 }
 
 /// First line of `<program> --version`, trimmed of mpv's copyright notice.
-async fn version(program: &OsStr) -> Option<String> {
-    let out = Command::new(program).arg("--version").output().await.ok()?;
+async fn version(program: &OsStr, args: &[&str]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .arg("--version")
+        .current_dir(std::env::temp_dir())
+        .output()
+        .await
+        .ok()?;
     if !out.status.success() {
         return None;
     }

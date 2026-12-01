@@ -13,14 +13,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::peer::{DownloadStatus, Peer, PeerEffect, retry_delay};
-use crabwave_core::protocol::{Message, PeerId, TrackId, TrackRef, sanitize_display};
-use crabwave_fetch::Cache;
+use crabwave_core::protocol::{Message, PeerId, QueueState, TrackId, TrackRef, sanitize_display};
+use crabwave_fetch::{Cache, MAX_CACHE_BYTES};
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::Link;
 use crossterm::event::{self, Event, KeyEvent};
 use ratatui::DefaultTerminal;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::app::{Action, App, title};
@@ -110,6 +111,8 @@ async fn session(
     peer.set_output_latency(app.offset_ms);
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    // The running download (one at a time): aborting it kills yt-dlp's process tree.
+    let mut download: Option<(TrackId, AbortHandle)> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // In raw mode Ctrl-C arrives as a key instead; this covers `--plain`.
@@ -117,14 +120,8 @@ async fn session(
     tokio::pin!(ctrl_c);
 
     loop {
-        for track in peer
-            .queue()
-            .upcoming
-            .iter()
-            .map(|i| &i.track)
-            .chain(peer.queue().now_playing.as_ref().map(|np| &np.item.track))
-        {
-            app.set_download(track.id.clone(), peer.download_status(&track.id));
+        for id in queued_ids(peer.queue()) {
+            app.set_download(id.clone(), peer.download_status(id));
         }
         screen.show(app)?;
         let effects = tokio::select! {
@@ -145,12 +142,17 @@ async fn session(
                     Input::Empty => None,
                     Input::Chat(text) => Some(Message::Chat { from: link.me.clone(), text }),
                     Input::Add(query) => {
-                        app.info(format!("* searching for {query:?}…"));
-                        let done = done_tx.clone();
-                        tokio::spawn(async move {
-                            let result = crabwave_fetch::resolve(&query).await;
-                            let _ = done.send(Done::Resolved { query, result });
-                        });
+                        // Refused links are reported at once; `resolve` checks again.
+                        if let Err(why) = crabwave_fetch::search_target(&query) {
+                            app.error(format!("* {why}. Or type search terms."));
+                        } else {
+                            app.info(format!("* searching for {query:?}…"));
+                            let (cache, done) = (cache.clone(), done_tx.clone());
+                            tokio::spawn(async move {
+                                let result = cache.resolve(&query).await;
+                                let _ = done.send(Done::Resolved { query, result });
+                            });
+                        }
                         None
                     }
                     Input::Skip => Some(Message::Skip),
@@ -222,7 +224,10 @@ async fn session(
                     vec![]
                 }
                 Done::Downloaded { track, result: Ok(()) } => {
-                    peer.download_finished(track.id, now())
+                    let effects = peer.download_finished(track.id, now());
+                    let queued: Vec<TrackId> = queued_ids(peer.queue()).cloned().collect();
+                    cache.evict(MAX_CACHE_BYTES, &queued);
+                    effects
                 }
                 Done::Downloaded { track, result: Err(e) } => {
                     let effects = peer.download_failed(track.id.clone(), now());
@@ -267,10 +272,17 @@ async fn session(
                 // `Peer` asks for one download at a time.
                 PeerEffect::Download(track) => {
                     let (cache, done) = (cache.clone(), done_tx.clone());
-                    tokio::spawn(async move {
+                    let id = track.id.clone();
+                    let task = tokio::spawn(async move {
                         let result = cache.download(&track).await.map(drop);
                         let _ = done.send(Done::Downloaded { track, result });
                     });
+                    download = Some((id, task.abort_handle()));
+                }
+                PeerEffect::CancelDownload(id) => {
+                    if let Some((_, task)) = download.take_if(|(running, _)| *running == id) {
+                        task.abort();
+                    }
                 }
                 PeerEffect::Player(cmd) => {
                     if let Err(e) = mpv.apply(cmd, |id: &TrackId| cache.find(id)).await {
@@ -278,9 +290,20 @@ async fn session(
                     }
                 }
                 PeerEffect::Chat { from, text } => app.chat(&from, &text),
+                PeerEffect::Warning(text) => app.error(format!("* {text}")),
             }
         }
     }
+}
+
+/// The current track's id, then the upcoming ones.
+fn queued_ids(queue: &QueueState) -> impl Iterator<Item = &TrackId> {
+    queue
+        .now_playing
+        .iter()
+        .map(|np| &np.item)
+        .chain(&queue.upcoming)
+        .map(|item| &item.track.id)
 }
 
 /// Where the [`App`] is shown.

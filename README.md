@@ -55,8 +55,10 @@ cargo run -- join <ticket> --name ana  # on a friend's machine
 **The ticket stays the same** every time you host, so friends can keep it. It holds your
 room's address and a secret: anyone with it can join, so share it like a password.
 - `crabwave host --new-secret` makes a new ticket for the same room: old tickets stop working
-  (e.g. after kicking someone, or if the ticket leaked).
-- `crabwave host --new-ticket` starts over with a completely new identity.
+  (e.g. if the ticket leaked).
+- `crabwave host --new-ticket` starts over with a completely new identity. Use this one to
+  lock out someone hostile you kicked: with `--new-secret` they still know your room's
+  address, and can tie up its connection slots.
 - The identity lives in `~/.config/crabwave` (`%LOCALAPPDATA%\crabwave` on Windows), readable
   only by you. crabwave refuses to use the files if other users can read them, and tells
   you how to fix it. Only one `crabwave host` can run with it at a time; for a second room
@@ -79,13 +81,13 @@ Type to chat, or:
 
 | command | |
 |---|---|
-| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready) |
+| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. One track at a time: a video link from a playlist or radio plays just that video; playlist links are refused. Up to 30 min, no live streams |
 | `!skip` | skip the current track |
 | `!pause` / `!resume` | pause or resume for everyone |
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
 | `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
-| `/kick <name>` | host only: remove someone (they can rejoin with the ticket; `--new-secret` locks them out) |
+| `/kick <name>` | host only: remove someone (they can rejoin with the ticket; restart with `--new-ticket` to lock them out) |
 | `!help` | list the commands |
 | `/quit` or Ctrl-C | leave |
 
@@ -113,6 +115,11 @@ one; it prints the name), each with its own cache.
   balance per app. crabwave shows up there as *crabwave* (pavucontrol, KDE/GNOME sound
   settings, the Windows volume mixer). Reset its balance to the centre.
 - **A track never starts:** run `crabwave doctor`, and update yt-dlp.
+- **"only https links from YouTube … can be queued":** crabwave only plays links from
+  YouTube, SoundCloud and Bandcamp, because every peer downloads what anyone queues. Type
+  search terms instead to find it on YouTube.
+- **Disk use:** downloads are cached (`~/.cache/crabwave`, `%LOCALAPPDATA%\crabwave` on
+  Windows) and trimmed to 2 GiB, oldest first. Delete the folder any time.
 
 ## Development
 

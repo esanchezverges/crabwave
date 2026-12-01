@@ -10,6 +10,7 @@
 //! - [`peer::Peer`] runs on every client (the host too) and drives its player.
 
 pub mod leader;
+pub mod link;
 pub mod peer;
 pub mod player;
 pub mod protocol;

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{PeerSpec, Sim, track};
-use crabwave_core::leader::START_LEAD_MS;
+use crabwave_core::leader::{REQUEST_BURST, REQUESTS_THROTTLED, START_LEAD_MS};
 use crabwave_core::peer::{DRIFT_THRESHOLD_MS, DownloadStatus};
 use crabwave_core::protocol::{MAX_FRAME, MAX_UPCOMING, MAX_URL, Message, PeerId, TrackId};
 
@@ -49,7 +49,7 @@ fn add(sim: &mut Sim, from: &str, id: &str, duration_ms: i64) {
 }
 
 fn tid(id: &str) -> Option<TrackId> {
-    Some(TrackId(id.into()))
+    Some(TrackId(format!("youtube:{id}")))
 }
 
 #[test]
@@ -224,8 +224,11 @@ fn a_member_cannot_grow_the_queue_past_a_frame() {
     let mut huge = track("huge", 60_000);
     huge.url = "x".repeat(MAX_URL + 1);
     sim.send("ana", Message::Add { track: huge });
+    sim.run_for(1_000);
+    // One per second, under the request rate limit.
     for i in 0..MAX_UPCOMING + 10 {
-        add(&mut sim, "ana", &format!("t{i}"), 60_000);
+        add(&mut sim, "ana", &format!("t{i}"), 120_000);
+        sim.run_for(1_000);
     }
     sim.run_for(8_000);
 
@@ -610,13 +613,15 @@ fn a_failed_download_is_retried_with_backoff() {
     sim.run_for(5_000);
     assert_eq!(sim.download_attempts("ana", "song"), 1);
     assert_eq!(
-        sim.peer("ana").download_status(&TrackId("song".into())),
+        sim.peer("ana")
+            .download_status(&TrackId("youtube:song".into())),
         DownloadStatus::Retrying { failures: 1 }
     );
     sim.run_for(15_000);
     assert_eq!(sim.download_attempts("ana", "song"), 3);
     assert_eq!(
-        sim.peer("ana").download_status(&TrackId("song".into())),
+        sim.peer("ana")
+            .download_status(&TrackId("youtube:song".into())),
         DownloadStatus::Ready
     );
     // The room started without ana (ready timeout); ana catches up.
@@ -635,7 +640,10 @@ fn a_download_that_keeps_failing_is_given_up_and_later_tracks_still_download() {
 
     // 1 try + 3 retries, then nothing more.
     assert_eq!(sim.download_attempts("ana", "broken"), 4);
-    let status = |s: &Sim, t: &str| s.peer("ana").download_status(&TrackId(t.into()));
+    let status = |s: &Sim, t: &str| {
+        s.peer("ana")
+            .download_status(&TrackId(format!("youtube:{t}")))
+    };
     assert_eq!(status(&sim, "broken"), DownloadStatus::Failed);
     // `next` was fetched while `broken` waited for its retries.
     assert_eq!(status(&sim, "next"), DownloadStatus::Ready);
@@ -668,7 +676,8 @@ fn the_next_track_downloads_while_the_current_one_plays_so_skip_is_instant() {
     assert_eq!(sim.now_playing(), tid("first"));
     for p in ["host", "ana", "ben"] {
         assert_eq!(
-            sim.peer(p).download_status(&TrackId("second".into())),
+            sim.peer(p)
+                .download_status(&TrackId("youtube:second".into())),
             DownloadStatus::Ready,
             "{p} should have prefetched the next track"
         );
@@ -681,5 +690,93 @@ fn the_next_track_downloads_while_the_current_one_plays_so_skip_is_instant() {
     sim.run_for(START_LEAD_MS + 200);
     assert_eq!(sim.now_playing(), tid("second"));
     assert!(sim.position("host").unwrap() > 0, "should already play");
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn a_track_leaving_the_queue_cancels_its_download_and_frees_the_slot() {
+    let mut sim = room();
+    add(&mut sim, "ana", "first", 300_000);
+    add(&mut sim, "ana", "second", 300_000);
+    // ben takes 5 s per download; skip `first` while ben is still fetching it.
+    sim.run_for(1_000);
+    assert_eq!(
+        sim.peer("ben")
+            .download_status(&TrackId("youtube:first".into())),
+        DownloadStatus::Downloading
+    );
+    sim.send("host", Message::Skip);
+    sim.run_for(500);
+
+    assert_eq!(
+        sim.cancelled_downloads("ben"),
+        [TrackId("youtube:first".into())]
+    );
+    assert_eq!(
+        sim.peer("ben")
+            .download_status(&TrackId("youtube:second".into())),
+        DownloadStatus::Downloading,
+        "the next track starts at once instead of waiting for the skipped one"
+    );
+    sim.run_for(8_000);
+    assert_eq!(sim.now_playing(), tid("second"));
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+    assert_eq!(sim.max_parallel_downloads("ben"), 1);
+}
+
+#[test]
+fn a_pause_resume_flood_does_not_swamp_a_slow_honest_peer() {
+    let mut sim = Sim::new("host", PeerSpec::default());
+    sim.join(
+        "mallory",
+        PeerSpec {
+            latency_ms: 20,
+            ..Default::default()
+        },
+    );
+    // A slow link: 2 kB/s.
+    sim.join(
+        "slow",
+        PeerSpec {
+            latency_ms: 80,
+            bandwidth: Some(2),
+            ..Default::default()
+        },
+    );
+    sim.run_for(2_000);
+    // A full queue makes every queue message big.
+    for i in 0..=MAX_UPCOMING {
+        add(&mut sim, "host", &format!("track{i}"), 600_000);
+        sim.run_for(1_000);
+    }
+    sim.run_for(30_000); // let the slow link catch up
+    let queue_bytes = serde_json::to_vec(&Message::Queue(sim.queue().clone()))
+        .unwrap()
+        .len();
+    assert!(queue_bytes > 4_000, "{queue_bytes} bytes");
+
+    // 100 pause/resume per second for 5 s.
+    for i in 0..500 {
+        let msg = if i % 2 == 0 {
+            Message::Pause
+        } else {
+            Message::Resume
+        };
+        sim.send("mallory", msg);
+        sim.step();
+    }
+    sim.run_for(30_000);
+
+    assert!(sim.too_slow.is_empty(), "dropped: {:?}", sim.too_slow);
+    // Without the limit, ~500 queue messages would pile up for the slow peer.
+    let outbox = sim.max_outbox("slow");
+    assert!(
+        outbox <= 2 * REQUEST_BURST as usize + 10,
+        "slow peer outbox {outbox}"
+    );
+    assert_eq!(
+        sim.notices_seen_by("mallory"),
+        [REQUESTS_THROTTLED.to_string()]
+    );
     assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
 }
