@@ -9,6 +9,8 @@ pub enum Input {
     Pause,
     Resume,
     Queue,
+    /// Show the room ticket again.
+    Ticket,
     Help,
     Quit,
     /// A mistyped command, with what to tell the user. Never sent as chat.
@@ -22,7 +24,8 @@ commands:
   !skip                        skip the current track
   !pause / !resume             pause or resume for everyone
   !queue                       show the queue
-  /quit                        leave the room
+  /ticket                      show the room ticket to share
+  /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
 
 pub fn parse(line: &str) -> Input {
@@ -30,8 +33,11 @@ pub fn parse(line: &str) -> Input {
     if line.is_empty() {
         return Input::Empty;
     }
-    if line == "/quit" {
-        return Input::Quit;
+    match line {
+        "/quit" => return Input::Quit,
+        "/ticket" => return Input::Ticket,
+        "/help" => return Input::Help,
+        _ => {}
     }
     let Some(command) = line.strip_prefix('!') else {
         return Input::Chat(line.to_owned());
@@ -47,6 +53,7 @@ pub fn parse(line: &str) -> Input {
         ("resume" | "r", "") => Input::Resume,
         ("queue" | "q", "") => Input::Queue,
         ("help" | "h", "") => Input::Help,
+        ("ticket" | "t", "") => Input::Ticket,
         ("quit", "") => Input::Quit,
         _ => Input::Invalid(format!("unknown command {line:?}, try !help")),
     }
@@ -78,6 +85,9 @@ mod tests {
         assert_eq!(parse("!queue"), Input::Queue);
         assert_eq!(parse("/quit"), Input::Quit);
         assert_eq!(parse("!quit"), Input::Quit);
+        assert_eq!(parse("/ticket"), Input::Ticket);
+        assert_eq!(parse("!ticket"), Input::Ticket);
+        assert_eq!(parse("/help"), Input::Help);
     }
 
     #[test]
@@ -86,5 +96,8 @@ mod tests {
         assert!(matches!(parse("!add   "), Input::Invalid(_)));
         assert!(matches!(parse("!skip now"), Input::Invalid(_)));
         assert!(matches!(parse("!dance"), Input::Invalid(_)));
+        assert!(matches!(parse("!ticket please"), Input::Invalid(_)));
+        // Other slash lines are chat, as before.
+        assert_eq!(parse("/shrug"), Input::Chat("/shrug".into()));
     }
 }

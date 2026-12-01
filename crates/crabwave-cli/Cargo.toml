@@ -19,3 +19,5 @@ crabwave-mpv.workspace = true
 tokio.workspace = true
 clap.workspace = true
 crabwave-net.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true

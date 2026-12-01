@@ -4,8 +4,8 @@ Listen to a shared music queue with friends, peer to peer, from your terminal.
 Like a Discord music bot, but without Discord: every peer downloads and plays the
 tracks locally, and only small sync messages travel between you.
 
-**Status:** early. The sync core is done and tested in simulation, and local playback
-works, and rooms with chat work peer to peer. Shared queue is next. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Status:** early. Rooms work peer to peer: chat, a shared queue and synced playback, in
+a full-screen terminal UI. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Install
 
@@ -49,17 +49,31 @@ cargo run -- host --name eric          # prints a cw1… ticket
 cargo run -- join <ticket> --name ana  # on a friend's machine
 ```
 
-In a room, type to chat, or:
+The room opens a full-screen UI: now playing with a progress bar, the queue (with your
+download state: `↓` downloading, `✓` ready), chat and room events, and who's in the room.
+Each connection shows **Direct** (peer to peer) or **Relay** (through an iroh relay, when
+the NATs don't allow a direct path) and its round-trip time; the host sees every peer,
+a joiner its link to the host.
+
+Type to chat, or:
 
 | command | |
 |---|---|
 | `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready) |
 | `!skip` | skip the current track |
 | `!pause` / `!resume` | pause or resume for everyone |
-| `!queue` | show the queue |
-| `/quit` | leave |
+| `!queue` | list the queue in the chat |
+| `/ticket` | show the ticket again, alone on screen so it's easy to copy |
+| `!help` | list the commands |
+| `/quit` or Ctrl-C | leave |
 
-`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent]`
+Up/Down recall what you typed, PgUp/PgDn scroll the chat. The ticket is also printed before
+the UI starts, so it's still in your terminal after you quit.
+
+`--plain` keeps the old line-based client (also used automatically when stdin or stdout is
+not a terminal): handy for scripts and `tmux capture-pane`.
+
+`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain]`
 opens a host and joiners in tmux, each with its own cache.
 
 ## Development
