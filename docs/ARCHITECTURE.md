@@ -88,7 +88,11 @@ reports back with `download_finished` / `download_failed`.
 
 `crabwave-fetch` kills yt-dlp and reports a failure when a download stalls (no new bytes in
 the cache for 60 s, counting from the start) or runs past 15 minutes (`fetch::Limits`), so a
-hung yt-dlp can't hold the download slot forever.
+hung yt-dlp can't hold the download slot forever. A kill takes yt-dlp's whole process tree
+(ffmpeg too): a process group on Unix, a Job Object on Windows. Each attempt writes into its
+own `.dl-*` directory in the cache and the finished file is renamed into place, so partial
+files (`.part`, `.part-FragN`) are never taken for a track; `Cache::find` also accepts only
+`<stem>.<ext>`.
 
 A failed download is retried after 2 s, 5 s and 15 s (`DOWNLOAD_RETRY_DELAYS_MS`), then given
 up. While a track waits for a retry, later tracks keep downloading. A track that leaves the
