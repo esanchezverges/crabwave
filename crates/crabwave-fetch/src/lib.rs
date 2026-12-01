@@ -30,6 +30,12 @@ pub const MAX_FILE_SIZE: &str = "50M";
 /// tracks are kept). See [`Cache::evict`].
 pub const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// An attempt's `.dl-*` directory untouched for this long is left over from a crash: a
+/// running attempt can't be older than [`Limits::total`] (15 min). Age instead of "is its
+/// process alive" works the same on every OS, with several crabwaves sharing a cache, and
+/// when a pid has been reused.
+const STALE_ATTEMPT: Duration = Duration::from_secs(60 * 60);
+
 /// When a download is abandoned (yt-dlp killed, reported as a failure so the caller can
 /// retry): a stalled network or a stuck extractor would otherwise hold the download slot
 /// forever.
@@ -66,11 +72,49 @@ impl Cache {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("cannot create cache dir {}", dir.display()))?;
-        Ok(Self {
+        let cache = Self {
             dir,
             limits: Limits::default(),
             program: None,
-        })
+        };
+        cache.remove_stale_attempts(STALE_ATTEMPT);
+        Ok(cache)
+    }
+
+    /// Download attempt directories (`.dl-*`): path, when anything in it last changed, and
+    /// the bytes in it.
+    fn attempts(&self) -> Vec<(PathBuf, SystemTime, u64)> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".dl-"))
+            .filter_map(|e| {
+                let meta = e.metadata().ok().filter(|m| m.is_dir())?;
+                let mut changed = meta.modified().ok()?;
+                let mut bytes = 0;
+                for file in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                    if let Ok(m) = file.metadata() {
+                        bytes += m.len();
+                        changed = changed.max(m.modified().unwrap_or(changed));
+                    }
+                }
+                Some((e.path(), changed, bytes))
+            })
+            .collect()
+    }
+
+    /// Deletes attempt directories nothing touched for `max_age` (left by a crash or a
+    /// kill: a running attempt cleans up after itself). Returns the bytes freed.
+    fn remove_stale_attempts(&self, max_age: Duration) -> u64 {
+        let now = SystemTime::now();
+        self.attempts()
+            .into_iter()
+            .filter(|(_, changed, _)| now.duration_since(*changed).unwrap_or_default() >= max_age)
+            .filter(|(path, ..)| std::fs::remove_dir_all(path).is_ok())
+            .map(|(.., bytes)| bytes)
+            .sum()
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -299,8 +343,9 @@ impl Cache {
     }
 
     /// Deletes the least recently used files until the cache holds at most `max_bytes`,
-    /// never those of `keep` (the queued tracks). Files in use may fail to delete
-    /// (Windows): they are skipped. Returns the bytes freed.
+    /// never those of `keep` (the queued tracks). Running downloads count towards the size
+    /// but are left alone; stale attempt directories are deleted. Files in use may fail to
+    /// delete (Windows): they are skipped. Returns the bytes freed.
     pub fn evict(&self, max_bytes: u64, keep: &[TrackId]) -> u64 {
         let keep: Vec<String> = keep.iter().map(stem).collect();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -313,9 +358,11 @@ impl Cache {
                 Some((meta.modified().ok()?, meta.len(), e.path()))
             })
             .collect();
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        // Leftover attempt directories count too; stale ones go first.
+        let mut freed = self.remove_stale_attempts(STALE_ATTEMPT);
+        let running: u64 = self.attempts().iter().map(|a| a.2).sum();
+        let mut total: u64 = files.iter().map(|f| f.1).sum::<u64>() + running;
         files.sort();
-        let mut freed = 0;
         for (_, len, path) in files {
             if total <= max_bytes {
                 break;
@@ -664,6 +711,27 @@ mod tests {
         );
         assert_eq!(track_id_of("NA"), None);
         assert_eq!(track_id_of(":x"), None);
+    }
+
+    #[test]
+    fn stale_attempt_directories_are_removed() {
+        let dir = std::env::temp_dir().join(format!("crabwave-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::new(&dir).unwrap();
+        let attempt = dir.join(".dl-x-1-0");
+        std::fs::create_dir(&attempt).unwrap();
+        std::fs::write(attempt.join("a.webm.part"), vec![0u8; 10]).unwrap();
+        std::fs::create_dir(dir.join("other")).unwrap(); // not ours: left alone
+
+        // A fresh one may still be running, so creating a cache keeps it...
+        let cache2 = Cache::new(&dir).unwrap();
+        assert!(attempt.is_dir());
+        // ...one nothing touched for the max age is a leftover.
+        assert_eq!(cache2.remove_stale_attempts(Duration::ZERO), 10);
+        assert!(!attempt.exists());
+        assert!(dir.join("other").is_dir());
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
