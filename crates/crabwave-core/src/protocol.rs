@@ -79,13 +79,15 @@ impl TrackRef {
     }
 
     /// Whether a room may queue (and every peer download) this track: id and url printable
-    /// ASCII of bounded length, the url an [allowed link](crate::link), and a duration of
+    /// ASCII of bounded length, the id from an [allowed extractor](crate::link::is_allowed_id),
+    /// the url an [allowed link](crate::link), and a duration of
     /// 1 ms to [`MAX_TRACK_MS`]. The title isn't checked: it is sanitized wherever shown.
     pub fn is_acceptable(&self) -> bool {
         let ascii_field = |s: &str, max: usize| {
             !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
         };
         ascii_field(&self.id.0, MAX_TRACK_ID)
+            && crate::link::is_allowed_id(&self.id.0)
             && ascii_field(&self.url, MAX_URL)
             && crate::link::is_allowed(&self.url)
             && self
@@ -226,7 +228,7 @@ mod tests {
         // `"` doubles when JSON-escaped; 4-byte chars are the largest non-escaped ones.
         let item = QueueItem {
             track: TrackRef {
-                id: TrackId("\"".repeat(MAX_TRACK_ID)),
+                id: TrackId(format!("youtube:{}", "\"".repeat(MAX_TRACK_ID - 8))),
                 url: format!("https://youtu.be/{}", "\"".repeat(MAX_URL - 17)),
                 title: "🦀".repeat(MAX_TITLE_CHARS),
                 duration_ms: Some(MAX_TRACK_MS),
@@ -287,6 +289,8 @@ mod tests {
         assert!(bad(|t| t.id.0.clear()).is_none());
         assert!(bad(|t| t.id.0 = "a b".into()).is_none());
         assert!(bad(|t| t.id.0 = "x".repeat(MAX_TRACK_ID + 1)).is_none());
+        assert!(bad(|t| t.id.0 = "generic:abc".into()).is_none());
+        assert!(bad(|t| t.id.0 = "bandcampalbum:1".into()).is_none());
         assert!(bad(|t| t.url = "x".repeat(MAX_URL + 1)).is_none());
         assert!(bad(|t| t.url = "https://youtu.be/\n".into()).is_none());
         // Only allowed links (see `link`).

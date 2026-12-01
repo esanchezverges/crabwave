@@ -49,7 +49,7 @@ fn add(sim: &mut Sim, from: &str, id: &str, duration_ms: i64) {
 }
 
 fn tid(id: &str) -> Option<TrackId> {
-    Some(TrackId(id.into()))
+    Some(TrackId(format!("youtube:{id}")))
 }
 
 #[test]
@@ -610,13 +610,15 @@ fn a_failed_download_is_retried_with_backoff() {
     sim.run_for(5_000);
     assert_eq!(sim.download_attempts("ana", "song"), 1);
     assert_eq!(
-        sim.peer("ana").download_status(&TrackId("song".into())),
+        sim.peer("ana")
+            .download_status(&TrackId("youtube:song".into())),
         DownloadStatus::Retrying { failures: 1 }
     );
     sim.run_for(15_000);
     assert_eq!(sim.download_attempts("ana", "song"), 3);
     assert_eq!(
-        sim.peer("ana").download_status(&TrackId("song".into())),
+        sim.peer("ana")
+            .download_status(&TrackId("youtube:song".into())),
         DownloadStatus::Ready
     );
     // The room started without ana (ready timeout); ana catches up.
@@ -635,7 +637,10 @@ fn a_download_that_keeps_failing_is_given_up_and_later_tracks_still_download() {
 
     // 1 try + 3 retries, then nothing more.
     assert_eq!(sim.download_attempts("ana", "broken"), 4);
-    let status = |s: &Sim, t: &str| s.peer("ana").download_status(&TrackId(t.into()));
+    let status = |s: &Sim, t: &str| {
+        s.peer("ana")
+            .download_status(&TrackId(format!("youtube:{t}")))
+    };
     assert_eq!(status(&sim, "broken"), DownloadStatus::Failed);
     // `next` was fetched while `broken` waited for its retries.
     assert_eq!(status(&sim, "next"), DownloadStatus::Ready);
@@ -668,7 +673,8 @@ fn the_next_track_downloads_while_the_current_one_plays_so_skip_is_instant() {
     assert_eq!(sim.now_playing(), tid("first"));
     for p in ["host", "ana", "ben"] {
         assert_eq!(
-            sim.peer(p).download_status(&TrackId("second".into())),
+            sim.peer(p)
+                .download_status(&TrackId("youtube:second".into())),
             DownloadStatus::Ready,
             "{p} should have prefetched the next track"
         );
@@ -692,15 +698,20 @@ fn a_track_leaving_the_queue_cancels_its_download_and_frees_the_slot() {
     // ben takes 5 s per download; skip `first` while ben is still fetching it.
     sim.run_for(1_000);
     assert_eq!(
-        sim.peer("ben").download_status(&TrackId("first".into())),
+        sim.peer("ben")
+            .download_status(&TrackId("youtube:first".into())),
         DownloadStatus::Downloading
     );
     sim.send("host", Message::Skip);
     sim.run_for(500);
 
-    assert_eq!(sim.cancelled_downloads("ben"), [TrackId("first".into())]);
     assert_eq!(
-        sim.peer("ben").download_status(&TrackId("second".into())),
+        sim.cancelled_downloads("ben"),
+        [TrackId("youtube:first".into())]
+    );
+    assert_eq!(
+        sim.peer("ben")
+            .download_status(&TrackId("youtube:second".into())),
         DownloadStatus::Downloading,
         "the next track starts at once instead of waiting for the skipped one"
     );

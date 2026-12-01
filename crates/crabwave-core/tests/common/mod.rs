@@ -42,7 +42,7 @@ impl Default for PeerSpec {
 
 pub fn track(id: &str, duration_ms: i64) -> TrackRef {
     TrackRef {
-        id: TrackId(id.into()),
+        id: TrackId(format!("youtube:{id}")),
         url: format!("https://www.youtube.com/watch?v={id}"),
         title: id.into(),
         duration_ms: Some(duration_ms),
@@ -247,13 +247,17 @@ impl Sim {
     /// The next `times` downloads of `track` by `name` fail.
     pub fn fail_downloads(&mut self, name: &str, track: &str, times: u32) {
         let p = self.peers.get_mut(&id(name)).unwrap();
-        p.fail_plan.insert(TrackId(track.into()), times);
+        p.fail_plan
+            .insert(TrackId(format!("youtube:{track}")), times);
     }
 
     /// How many times `name` started downloading `track`.
     pub fn download_attempts(&self, name: &str, track: &str) -> u32 {
         let p = &self.peers[&id(name)];
-        p.attempts.get(&TrackId(track.into())).copied().unwrap_or(0)
+        p.attempts
+            .get(&TrackId(format!("youtube:{track}")))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Downloads `name` cancelled, in order.

@@ -19,6 +19,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{Instant, MissedTickBehavior};
 
+/// yt-dlp extractors allowed to run (`--use-extractors`, names as in `yt-dlp
+/// --list-extractors`): the sites of [`link::ALLOWED_HOSTS`], plus YouTube search for
+/// `ytsearch1:`. Never the generic extractor, which fetches any page a redirect points to.
+pub const EXTRACTORS: &str = "youtube,youtube:search,soundcloud,bandcamp";
+
 /// Largest file yt-dlp may download (`--max-filesize`). A 30 min track is ~30 MB of opus.
 pub const MAX_FILE_SIZE: &str = "50M";
 /// The cache is trimmed to this size after each download (oldest files first; queued
@@ -137,6 +142,9 @@ impl Cache {
                 "--format",
                 "bestaudio/best",
                 "--no-playlist",
+                // A playlist link still downloads one entry, and prints one id (checked below).
+                "--playlist-items",
+                "1",
                 "--no-progress",
                 "--quiet",
                 "--no-warnings",
@@ -206,11 +214,18 @@ impl Cache {
             .context("yt-dlp left no audio file (live, too long, or over the size limit?)")?;
         // The id is what peers and the cache trust, the url what was fetched: they must
         // name the same track, or anyone could store any audio under a real track's id.
+        // Exactly one entry: with several (a playlist), one could be written to the file
+        // while another prints the requested id.
         let printed = stdout.await.unwrap_or_default();
-        let got = printed.lines().rev().find_map(track_id_of);
+        let lines: Vec<&str> = printed.lines().filter(|l| !l.trim().is_empty()).collect();
+        let got = match lines[..] {
+            [line] => track_id_of(line),
+            _ => None,
+        };
         if got.as_ref() != Some(&track.id) {
             bail!(
-                "the link does not lead to the track it claims (got {:?})",
+                "the link does not lead to the track it claims ({} entries, got {:?})",
+                lines.len(),
                 got.map(|id| id.0)
             );
         }
@@ -266,12 +281,17 @@ impl Cache {
     }
 
     /// yt-dlp, locked down: no config files (a `yt-dlp.conf` in the working directory
-    /// would be loaded, and could `--exec` anything), no `--exec`, running in the cache
-    /// dir. Killed if dropped.
+    /// would be loaded, and could `--exec` anything), no `--exec`, only the [`EXTRACTORS`]
+    /// of allowed sites, running in the cache dir. Killed if dropped.
     fn yt_dlp(&self) -> Command {
         let mut command = Command::new(self.program.clone().unwrap_or_else(program));
         command
-            .args(["--ignore-config", "--no-exec"])
+            .args([
+                "--ignore-config",
+                "--no-exec",
+                "--use-extractors",
+                EXTRACTORS,
+            ])
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -865,6 +885,31 @@ wait"#;
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_playlist_cannot_smuggle_other_audio_under_the_real_id() {
+        // Entry 1 (other audio) is written to the file; entry 2 is the real video, already
+        // "downloaded", but yt-dlp still prints its id.
+        let body = r#"echo evil > "$out"; echo Youtube:evil; echo Youtube:abc"#;
+        let (cache, dir) = fake_cache("playlist", body, short_limits());
+        let err = cache.download(&song()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("2 entries"), "{err:#}");
+        assert!(
+            cache_entries(&cache).is_empty(),
+            "{:?}",
+            cache_entries(&cache)
+        );
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(log.contains(" --playlist-items 1 "), "{log}");
+
+        // And no id at all is refused too.
+        let (cache, dir2) = fake_cache("noid", r#"echo audio > "$out""#, short_limits());
+        let err = cache.download(&song()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("0 entries"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn unacceptable_tracks_are_refused_without_running_yt_dlp() {
         let (cache, dir) = fake_cache("refuse", r#"echo ran"#, short_limits());
         let bad = |f: fn(&mut TrackRef)| {
@@ -903,7 +948,12 @@ wait"#;
                 line.starts_with(&format!("cwd={} ", cwd.display())),
                 "{line}"
             );
-            assert!(line.contains(" args=--ignore-config --no-exec "), "{line}");
+            assert!(
+                line.contains(&format!(
+                    " args=--ignore-config --no-exec --use-extractors {EXTRACTORS} "
+                )),
+                "{line}"
+            );
         }
         // Search terms reach yt-dlp as a search, never as a URL.
         assert!(log.contains("-- ytsearch1:anything"), "{log}");

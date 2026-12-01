@@ -399,7 +399,7 @@ mod tests {
     fn item(id: &str) -> QueueItem {
         QueueItem {
             track: TrackRef {
-                id: TrackId(id.into()),
+                id: TrackId(format!("youtube:{id}")),
                 url: format!("https://www.youtube.com/watch?v={id}"),
                 title: id.into(),
                 duration_ms: Some(1_000),
@@ -495,14 +495,14 @@ mod tests {
         assert_eq!(
             fx,
             [
-                PeerEffect::CancelDownload(TrackId("a".into())),
+                PeerEffect::CancelDownload(TrackId("youtube:a".into())),
                 PeerEffect::Download(item("b").track)
             ]
         );
         // A late report for the cancelled download changes nothing.
-        assert_eq!(peer.download_failed(TrackId("a".into()), 20), []);
+        assert_eq!(peer.download_failed(TrackId("youtube:a".into()), 20), []);
         assert_eq!(
-            peer.download_status(&TrackId("b".into())),
+            peer.download_status(&TrackId("youtube:b".into())),
             DownloadStatus::Downloading
         );
     }
@@ -512,12 +512,12 @@ mod tests {
         let downloads = |fx: &[PeerEffect]| -> Vec<String> {
             fx.iter()
                 .filter_map(|e| match e {
-                    PeerEffect::Download(t) => Some(t.id.0.clone()),
+                    PeerEffect::Download(t) => Some(t.id.0.trim_start_matches("youtube:").into()),
                     _ => None,
                 })
                 .collect()
         };
-        let id = |s: &str| TrackId(s.into());
+        let id = |s: &str| TrackId(format!("youtube:{s}"));
 
         let mut peer = Peer::new(0);
         let queue = QueueState {

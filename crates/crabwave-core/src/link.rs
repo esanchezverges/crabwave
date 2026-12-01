@@ -22,6 +22,18 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "*.bandcamp.com",
 ];
 
+/// Extractors a [`TrackId`](crate::protocol::TrackId) may name (`youtube:<id>`, ...): the
+/// sites above. Ids from any other extractor (yt-dlp's generic one, album or playlist
+/// extractors) are refused.
+pub const ALLOWED_ID_PREFIXES: &[&str] = &["youtube:", "soundcloud:", "bandcamp:"];
+
+/// Whether a track id names one of the allowed extractors, with a non-empty id after it.
+pub fn is_allowed_id(id: &str) -> bool {
+    ALLOWED_ID_PREFIXES
+        .iter()
+        .any(|p| id.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+}
+
 /// Shown when a link is refused.
 pub const ALLOWED_DESCRIPTION: &str =
     "https links from YouTube (youtube.com, youtu.be, music.youtube.com), SoundCloud or Bandcamp";
@@ -86,6 +98,23 @@ mod tests {
             "https://youtube.com?x#y",
         ] {
             assert!(is_allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn ids_must_come_from_allowed_extractors() {
+        for id in ["youtube:dQw4w9WgXcQ", "soundcloud:123", "bandcamp:456"] {
+            assert!(is_allowed_id(id), "{id}");
+        }
+        for id in [
+            "generic:x",
+            "youtube:",
+            "bandcampalbum:1",
+            "soundcloudset:1",
+            "x",
+            "",
+        ] {
+            assert!(!is_allowed_id(id), "{id}");
         }
     }
 

@@ -35,6 +35,18 @@ async fn resolves_and_downloads_a_real_track() -> anyhow::Result<()> {
     let err = cache.download(&poisoned).await.unwrap_err();
     assert!(format!("{err:#}").contains("does not lead"), "{err:#}");
     assert_eq!(cache.find(&poisoned.id), None);
+
+    // Allowed host, but no allowed extractor for the page: never handed to the generic
+    // extractor (which would fetch whatever it redirects to).
+    for url in ["https://bandcamp.com/x", "https://www.youtube.com/about/"] {
+        let err = cache.resolve(url).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Unsupported URL") || err.contains("No suitable extractor"),
+            "{url}: {err}"
+        );
+        assert!(!err.contains("[generic]"), "{url}: {err}");
+    }
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -419,7 +419,7 @@ mod tests {
     fn add(id: &str) -> Message {
         Message::Add {
             track: TrackRef {
-                id: TrackId(id.into()),
+                id: TrackId(format!("youtube:{id}")),
                 url: format!("https://www.youtube.com/watch?v={id}"),
                 title: id.into(),
                 duration_ms: Some(60_000),
@@ -429,7 +429,7 @@ mod tests {
 
     fn ready(id: &str) -> Message {
         Message::Ready {
-            track: TrackId(id.into()),
+            track: TrackId(format!("youtube:{id}")),
         }
     }
 
@@ -446,7 +446,7 @@ mod tests {
 
     fn readiness(track: Option<&str>, names: &[&str]) -> Message {
         Message::Readiness {
-            track: track.map(|t| TrackId(t.into())),
+            track: track.map(|t| TrackId(format!("youtube:{t}"))),
             ready: names.iter().map(|n| peer(n)).collect(),
         }
     }
@@ -742,7 +742,10 @@ mod tests {
         l.handle(&peer("ana"), ready("a"), 0);
         l.handle(&peer("ana"), ready("b"), 0);
         l.handle(&peer("host"), Message::Skip, 10);
-        assert_eq!(l.ready.keys().collect::<Vec<_>>(), [&TrackId("b".into())]);
+        assert_eq!(
+            l.ready.keys().collect::<Vec<_>>(),
+            [&TrackId("youtube:b".into())]
+        );
     }
 
     #[test]
