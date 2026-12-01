@@ -39,6 +39,13 @@ Read `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` before changing behaviour.
 - To try rooms locally: run `crabwave host` / `crabwave join <ticket>` in tmux panes and drive
   them with `tmux send-keys` / `capture-pane`.
 
+- Cross-platform: Linux and Windows are supported (CI runs both). Platform differences stay
+  behind `cfg` in adapters (e.g. `crabwave-mpv`'s `ipc` module: Unix socket vs named pipe).
+  Quick local check for Windows: `cargo clippy -p crabwave-mpv -p crabwave-fetch -p crabwave-core
+  --all-targets --target x86_64-pc-windows-gnu` (the net/CLI crates need CI: `ring` needs a C
+  cross-compiler).
+- Releases: `.github/workflows/release.yml` on `v*` tags. Don't create tags unless asked.
+
 ## Things only the human can verify
 
 Real NAT traversal across different networks, and whether playback *sounds* in sync.
