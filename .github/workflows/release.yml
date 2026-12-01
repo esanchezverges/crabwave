@@ -2,15 +2,23 @@ name: Release
 
 # Push a tag to publish: git tag v0.1.0 && git push origin v0.1.0
 # Tags with a dash (v0.2.0-rc1) become pre-releases.
+# Pull requests that touch packaging build and test the bundles without releasing anything.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - ".gitattributes"
 
 # Nothing by default; each job asks for what it needs (only `release` can write).
 permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  # Names the archives: the tag, or "test" on pull requests.
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'test' }}
 
 jobs:
   build:
@@ -44,7 +52,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="crabwave-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="crabwave-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp README.md LICENSE "dist/$name/"
           cd dist
@@ -67,8 +75,50 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  # crabwave, mpv and yt-dlp as a Flatpak bundle (network and sound only), built offline
+  # from packaging/flatpak in Flathub's builder image.
+  flatpak:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60
+      options: --privileged # flatpak-builder needs bubblewrap
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: packaging/flatpak/io.github.esanchezverges.Crabwave.yml
+          bundle: crabwave-${{ env.VERSION }}-x86_64.flatpak
+          # From a clean state, like the other release builds.
+          cache: false
+          upload-artifact: false
+      - name: Test the bundle
+        run: |
+          set -eu
+          app=io.github.esanchezverges.Crabwave
+          flatpak install --user -y --noninteractive "crabwave-${VERSION}-x86_64.flatpak"
+          flatpak run "$app" --version
+          flatpak run "$app" doctor
+          # Isolation: the app must not see the home directory.
+          mkdir -p "$HOME/Documents" && touch "$HOME/Documents/private"
+          if flatpak run --command=sh "$app" -c 'ls ~/Documents/private'; then
+            echo "the Flatpak can read ~/Documents" >&2; exit 1
+          fi
+      - name: Checksum
+        run: |
+          mkdir dist
+          mv "crabwave-${VERSION}-x86_64.flatpak" dist/
+          cd dist && sha256sum *.flatpak > "crabwave-${VERSION}-x86_64.flatpak.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flatpak
+          path: dist/*
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, flatpak]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release
@@ -87,6 +137,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.flatpak
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

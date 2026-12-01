@@ -1,0 +1,185 @@
+# crabwave as a Flatpak: crabwave, mpv (audio only) and yt-dlp, with network and sound
+# access and nothing else. Build and install for yourself (see packaging/flatpak/README.md):
+#
+#   flatpak run org.flatpak.Builder --user --install --force-clean build-dir \
+#       packaging/flatpak/io.github.esanchezverges.Crabwave.yml
+#   flatpak run io.github.esanchezverges.Crabwave doctor
+app-id: io.github.esanchezverges.Crabwave
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: crabwave
+
+# Network (peers, relays, downloads) and sound. No files, devices or session bus.
+# crabwave's identity and cache live in ~/.var/app/io.github.esanchezverges.Crabwave/.
+finish-args:
+  - --share=network
+  - --socket=pulseaudio
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - /share/doc
+  - /share/zsh
+  - /share/bash-completion
+  - /share/fish
+  - /share/applications
+  - /share/icons
+  - "*.a"
+
+modules:
+  # mpv needs libass and libplacebo even without video; build them minimal.
+  - name: libass
+    buildsystem: meson
+    config-opts:
+      - -Dfontconfig=disabled
+      - -Dlibunibreak=disabled
+      - -Drequire-system-font-provider=false
+      - -Dasm=disabled
+      - -Dtest=disabled
+    sources:
+      - type: git
+        url: https://github.com/libass/libass.git
+        tag: 0.17.5
+        commit: 4a05d8127f525943ebf45fdc6497c9e665947f0d
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Dvulkan=disabled
+      - -Dopengl=disabled
+      - -Dd3d11=disabled
+      - -Dglslang=disabled
+      - -Dshaderc=disabled
+      - -Dlcms=disabled
+      - -Ddovi=disabled
+      - -Dlibdovi=disabled
+      - -Dunwind=disabled
+      - -Dxxhash=disabled
+      - -Ddemos=false
+      - -Dtests=false
+    sources:
+      - type: git
+        url: https://code.videolan.org/videolan/libplacebo.git
+        tag: v7.387.0
+        commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
+
+  # crabwave passes --ytdl=no, an option of mpv's built-in Lua ytdl hook: without Lua,
+  # mpv rejects it and exits. So mpv gets Lua, as in regular mpv builds.
+  - name: luajit
+    buildsystem: simple
+    build-commands:
+      - make -j"$FLATPAK_BUILDER_N_JOBS" PREFIX=/app
+      - make install PREFIX=/app
+    cleanup:
+      - /bin
+      - /share/lua
+      - /share/luajit-*
+    sources:
+      - type: git
+        url: https://github.com/LuaJIT/LuaJIT.git
+        # Rolling releases: the version comes from the commit history.
+        disable-shallow-clone: true
+        branch: v2.1
+        commit: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+
+  # FFmpeg comes from the runtime; AAC and other patented codecs from its
+  # org.freedesktop.Platform.codecs-extra extension, which Flatpak installs with it.
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dcplayer=true
+      - -Dlibmpv=false
+      - -Dmanpage-build=disabled
+      - -Dhtml-build=disabled
+      - -Dpdf-build=disabled
+      - -Dtests=false
+      - -Dpulse=enabled
+      - -Dpipewire=disabled
+      - -Dalsa=disabled
+      - -Djack=disabled
+      - -Dsdl2-audio=disabled
+      - -Dopenal=disabled
+      # Audio only: no video outputs, hardware decoding or screen access.
+      - -Dx11=disabled
+      - -Dwayland=disabled
+      - -Dgl=disabled
+      - -Degl=disabled
+      - -Dvulkan=disabled
+      - -Ddrm=disabled
+      - -Dgbm=disabled
+      - -Dvaapi=disabled
+      - -Dvdpau=disabled
+      - -Dcaca=disabled
+      - -Dsixel=disabled
+      - -Dsdl2-video=disabled
+      - -Dshaderc=disabled
+      - -Dspirv-cross=disabled
+      - -Dcuda-hwaccel=disabled
+      - -Dcuda-interop=disabled
+      - -Ddmabuf-wayland=disabled
+      - -Dzimg=disabled
+      - -Djpeg=disabled
+      - -Dlcms2=disabled
+      # No discs, network streams or JavaScript: crabwave plays local files only.
+      - -Dlua=luajit
+      - -Djavascript=disabled
+      - -Dlibarchive=disabled
+      - -Dlibbluray=disabled
+      - -Ddvdnav=disabled
+      - -Dcdda=disabled
+      - -Ddvbin=disabled
+      - -Dlibcurl=disabled
+      - -Dlibavdevice=disabled
+      - -Drubberband=disabled
+      - -Duchardet=disabled
+      - -Dvapoursynth=disabled
+      - -Dcplugins=disabled
+      - -Dsdl2-gamepad=disabled
+    sources:
+      - type: git
+        url: https://github.com/mpv-player/mpv.git
+        tag: v0.42.0
+        commit: b0841e8c4d156b8403dc1876c4cbd9011eb583f3
+
+  # yt-dlp as its zipapp, run by the runtime's Python. It can't update itself in here:
+  # bump it in this file (flatpak-external-data-checker does it from x-checker-data).
+  - name: yt-dlp
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 yt-dlp /app/bin/yt-dlp
+    sources:
+      - type: file
+        url: https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp
+        sha256: e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256
+        x-checker-data:
+          type: json
+          url: https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
+          version-query: .tag_name
+          url-query: .assets[] | select(.name == "yt-dlp") | .browser_download_url
+
+  - name: crabwave
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/crabwave/cargo
+        CARGO_NET_OFFLINE: "true"
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml
+      - cargo --offline build --release --locked -p crabwave-cli
+      - install -Dm755 target/release/crabwave /app/bin/crabwave
+      - install -Dm644 packaging/flatpak/io.github.esanchezverges.Crabwave.metainfo.xml
+        /app/share/metainfo/io.github.esanchezverges.Crabwave.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.esanchezverges.Crabwave/LICENSE
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - build-dir
+          - .flatpak-builder
+      - cargo-sources.json

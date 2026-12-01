@@ -9,6 +9,23 @@ a full-screen terminal UI. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Install
 
+**Linux, sandboxed: Flatpak.** Download `crabwave-…-x86_64.flatpak` from
+[Releases](https://github.com/esanchezverges/crabwave/releases). It includes mpv and
+yt-dlp. Then:
+
+```sh
+flatpak install --user crabwave-…-x86_64.flatpak   # pulls the Freedesktop runtime from Flathub
+flatpak run io.github.esanchezverges.Crabwave join <ticket>
+```
+
+**Isolated:** crabwave sees none of your files, devices or desktop session; it only gets the
+network and sound. Its room identity and cache live in
+`~/.var/app/io.github.esanchezverges.Crabwave/`. **Updates:** yt-dlp can't update itself
+inside the Flatpak; install the next release's bundle when downloads start failing.
+`alias crabwave='flatpak run io.github.esanchezverges.Crabwave'` saves typing.
+
+**Otherwise:**
+
 1. Download the latest build for your system from
    [Releases](https://github.com/esanchezverges/crabwave/releases):
    - **Linux** (any distro): `crabwave-…-x86_64-unknown-linux-musl.tar.gz`

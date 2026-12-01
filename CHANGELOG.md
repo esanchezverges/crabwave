@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Packaging
+- **Flatpak for Linux** (`crabwave-…-x86_64.flatpak` on each release). It bundles mpv (audio
+  only) and yt-dlp, and gets only the network and sound: no access to your files.
+  Built offline from `packaging/flatpak`.
+
 ## 0.2.0
 
 **Breaking:** the network protocol is now `crabwave/1`, and tickets start with `cw2`. 0.1.x and 0.2.x
