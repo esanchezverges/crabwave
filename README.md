@@ -82,8 +82,9 @@ next to a friend on speakers. 0–1000 ms; it only affects you and shows in the 
 `--plain` keeps the old line-based client (also used automatically when stdin or stdout is
 not a terminal): handy for scripts and `tmux capture-pane`.
 
-`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain]`
-opens a host and joiners in tmux, each with its own cache.
+`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent] [--plain] [--session NAME]`
+opens a host and joiners in a new tmux session (named `crabwave-dev-<pid>` unless you pick
+one; it prints the name), each with its own cache.
 
 ## Troubleshooting
 
