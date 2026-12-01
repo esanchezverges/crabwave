@@ -30,8 +30,8 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 | `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
 | `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI. | Yes |
 | *(planned)* `crabwave-net` | iroh transport: room tickets, connections, framing. | Yes |
-| *(planned)* `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
-| *(planned)* `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to cache. | Yes |
+| `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
+| `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to `~/.cache/crabwave`. | Yes |
 
 ## Sync model
 
@@ -49,6 +49,15 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
   cooldown between seeks.
 - **End of track:** the leader advances when position ≥ `duration_ms`.
 
+## Known limits
+
+- **Output latency differs per device.** Sync aligns what mpv *decodes*, not what reaches
+  your ears. Bluetooth headphones can add 100–300 ms. Fix later with a per-peer manual
+  offset (mpv `audio-delay`), or by subtracting mpv's `ao` latency.
+- **mpv `--ao=null` (tests only)** reports the position minus a fake ~180 ms buffer while
+  paused after a seek. Real outputs report it exactly. Don't tune `HOLD_TOLERANCE_MS`
+  against `--ao=null` numbers.
+
 ## Testing
 
 `crates/crabwave-core/tests/common` is a deterministic simulated room: per-peer clock
@@ -56,9 +65,13 @@ offset, latency, download time and playback rate, all in one simulated time. Sce
 `tests/room_sync.rs` cover skewed clocks, late join, drift, pause/resume, skip, track end
 and slow downloaders. They run in milliseconds.
 
+Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
+WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
+(`cargo test -- --ignored`).
+
 ## Milestones
 
-1. **Local playback:** `crabwave play <url>`: yt-dlp download to cache, mpv IPC adapter
+1. ✅ **Local playback:** `crabwave play <url>`: yt-dlp download to cache, mpv IPC adapter
    driving `PlayerCmd`, plus an integration test against headless mpv.
 2. **Two peers, chat:** iroh room ticket, join, framed JSON messages, chat in a plain CLI.
 3. **Shared queue:** `!add <query>` resolves via yt-dlp, leader orders, everyone prefetches.
