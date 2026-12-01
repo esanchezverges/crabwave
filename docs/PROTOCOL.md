@@ -59,6 +59,10 @@ track is `now_playing` (a `queue` moving on arrives before the matching `readine
   invisible formatting characters (bidi overrides, zero-width: text spoofing) stripped by the
   leader (`protocol::sanitize_display`). Clients sanitize again before printing, so they don't
   have to trust the host with their terminal.
+- Peers don't trust the host with what they download either: a `queue` with a track that
+  breaks the limits below (link, duration), more than 32 upcoming tracks or a negative
+  position is ignored whole, and each peer checks the link again before running yt-dlp.
+  A `pong` counts only if it echoes the `sent_at` of a ping this peer sent.
 
 ## Limits
 
@@ -69,7 +73,8 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
 |---|---|
 | `upcoming` | 32 tracks (`MAX_UPCOMING`) |
 | `TrackRef.id` | 1–64 bytes of printable ASCII, otherwise the `add` is dropped |
-| `TrackRef.url` | 1–512 bytes of printable ASCII, otherwise the `add` is dropped |
+| `TrackRef.url` | 1–512 bytes of printable ASCII, and an allowed link: `https://` on YouTube (`youtube.com`, `www.`/`m.`/`music.youtube.com`, `youtu.be`), SoundCloud (`soundcloud.com`, `www.`/`m.`) or Bandcamp (`bandcamp.com`, `<artist>.bandcamp.com`), with no userinfo, port, IP literal or punycode (`link::ALLOWED_HOSTS`). Otherwise the `add` is dropped |
+| `TrackRef.duration_ms` | required, 1 ms to 30 min (`MAX_TRACK_MS`): no live streams. Otherwise the `add` is dropped |
 | `TrackRef.title` | sanitized, truncated to 100 chars |
 | chat `text` | sanitized, truncated to 1000 chars |
 | name | 1–32 chars, no control or invisible characters |

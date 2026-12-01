@@ -79,7 +79,7 @@ Type to chat, or:
 
 | command | |
 |---|---|
-| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready) |
+| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. Up to 30 min, no live streams |
 | `!skip` | skip the current track |
 | `!pause` / `!resume` | pause or resume for everyone |
 | `!queue` | list the queue in the chat |
@@ -113,6 +113,11 @@ one; it prints the name), each with its own cache.
   balance per app. crabwave shows up there as *crabwave* (pavucontrol, KDE/GNOME sound
   settings, the Windows volume mixer). Reset its balance to the centre.
 - **A track never starts:** run `crabwave doctor`, and update yt-dlp.
+- **"only https links from YouTube … can be queued":** crabwave only plays links from
+  YouTube, SoundCloud and Bandcamp, because every peer downloads what anyone queues. Type
+  search terms instead to find it on YouTube.
+- **Disk use:** downloads are cached (`~/.cache/crabwave`, `%LOCALAPPDATA%\crabwave` on
+  Windows) and trimmed to 2 GiB, oldest first. Delete the folder any time.
 
 ## Development
 

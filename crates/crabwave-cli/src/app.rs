@@ -17,6 +17,8 @@ use crate::{clock, show};
 pub const MAX_LOG: usize = 500;
 /// Longest line the input box accepts (the leader truncates chat to this anyway).
 pub const MAX_INPUT_CHARS: usize = MAX_CHAT_LEN;
+/// Longest log line kept (yt-dlp errors can be long).
+const MAX_LOG_LINE_CHARS: usize = 2_000;
 /// Lines moved by PageUp / PageDown in the chat pane.
 const SCROLL_STEP: usize = 5;
 
@@ -268,7 +270,17 @@ impl App {
         }
     }
 
+    /// Every line is made safe here, whatever its source (chat, titles, yt-dlp's stderr in
+    /// errors): `--plain` prints it as is.
     fn push(&mut self, line: LogLine) {
+        let line = match line {
+            LogLine::Chat { from, text } => LogLine::Chat {
+                from: safe_line(&from),
+                text: safe_line(&text),
+            },
+            LogLine::Info(s) => LogLine::Info(safe_line(&s)),
+            LogLine::Error(s) => LogLine::Error(safe_line(&s)),
+        };
         if self.log.len() == MAX_LOG {
             self.log.pop_front();
         }
@@ -454,6 +466,22 @@ impl App {
     pub fn host_link(&self) -> Option<&ConnStatus> {
         self.conns.iter().find(|c| c.peer == Remote::Host)
     }
+}
+
+/// One terminal-safe line: line breaks and tabs become spaces, other control and invisible
+/// characters go (see [`sanitize_display`]), and it is cut to [`MAX_LOG_LINE_CHARS`].
+fn safe_line(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    sanitize_display(&flat, MAX_LOG_LINE_CHARS)
 }
 
 /// Lines announcing what changed between two queue states (new tracks, track changes,
@@ -681,6 +709,25 @@ pub(crate) mod tests {
         let mut app = app();
         app.chat(&PeerId("ana\u{1b}[2J".into()), "hi\u{202e} there\u{7}");
         assert_eq!(plain_log(&app), ["[ana[2J] hi there"]);
+    }
+
+    #[test]
+    fn every_log_line_is_terminal_safe() {
+        let mut app = app();
+        // E.g. a title or yt-dlp's stderr inside an error.
+        app.error("* could not download: ERROR: \u{1b}]0;pwned\u{7}bad\n\u{1b}[2Jline2\u{202e}");
+        app.info("* x\u{1b}[31m\ty");
+        app.chat(&PeerId("ana".into()), "a\nb");
+        assert_eq!(
+            plain_log(&app),
+            [
+                "* could not download: ERROR: ]0;pwnedbad [2Jline2",
+                "* x[31m y",
+                "[ana] ab"
+            ]
+        );
+        app.info("x".repeat(10_000));
+        assert_eq!(app.log().last().unwrap().plain().len(), MAX_LOG_LINE_CHARS);
     }
 
     #[test]
