@@ -55,9 +55,12 @@ jobs:
           name="crabwave-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp README.md LICENSE "dist/$name/"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            # crabwave.exe plus pinned mpv and yt-dlp, checked against versions.txt.
+            packaging/windows/bundle.sh "target/${{ matrix.target }}/release/crabwave.exe" "dist/$name"
+          fi
           cd dist
           if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "../target/${{ matrix.target }}/release/crabwave.exe" "$name/"
             7z a -tzip "$name.zip" "$name" > /dev/null
             sha256sum "$name.zip" > "$name.zip.sha256"
           else
@@ -65,6 +68,63 @@ jobs:
             tar czf "$name.tar.gz" "$name"
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           fi
+
+      # Unpacks the zip into a folder whose name has spaces, &, ( ) and ! (all valid in
+      # Windows paths, all special to cmd) and runs it the way a user would.
+      - name: Test the Windows bundle (portable mode)
+        if: contains(matrix.target, 'windows')
+        shell: cmd
+        env:
+          TEST_DIR: bundle test & (x) !y
+        run: |
+          set "T=%RUNNER_TEMP%\%TEST_DIR%"
+          set "B=%T%\crabwave-%VERSION%-${{ matrix.target }}"
+          7z x "dist\crabwave-%VERSION%-${{ matrix.target }}.zip" -o"%T%" > nul || exit /b 1
+          call "%B%\crabwave.cmd" --version || exit /b 1
+          call "%B%\crabwave.cmd" doctor > "%RUNNER_TEMP%\doctor.txt"
+          if errorlevel 1 (type "%RUNNER_TEMP%\doctor.txt" & exit /b 1)
+          type "%RUNNER_TEMP%\doctor.txt"
+          for /f "tokens=2" %%v in ('findstr /b /c:"yt-dlp " packaging\windows\versions.txt') do set "YTDLP_VERSION=%%v"
+          findstr /c:"%YTDLP_VERSION%" "%RUNNER_TEMP%\doctor.txt" > nul || (echo doctor didn't use the bundled yt-dlp %YTDLP_VERSION% & exit /b 1)
+          findstr /c:"days old" "%RUNNER_TEMP%\doctor.txt" > nul && echo ::warning::The bundled yt-dlp is old: bump it in packaging/windows/versions.txt
+          exit /b 0
+
+      # Windows Sandbox can't run on CI runners (no nested virtualization), so this only
+      # checks the config crabwave-sandbox.cmd writes, from the same awkward folder.
+      - name: Write the Windows Sandbox config
+        if: contains(matrix.target, 'windows')
+        shell: cmd
+        env:
+          TEST_DIR: bundle test & (x) !y
+        run: |
+          set "B=%RUNNER_TEMP%\%TEST_DIR%\crabwave-%VERSION%-${{ matrix.target }}"
+          call "%B%\crabwave-sandbox.cmd" --write-wsb "%RUNNER_TEMP%\test.wsb" || exit /b 1
+          type "%RUNNER_TEMP%\test.wsb"
+      - name: Check the Windows Sandbox config
+        if: contains(matrix.target, 'windows')
+        shell: pwsh
+        env:
+          TEST_DIR: bundle test & (x) !y
+        run: |
+          [xml]$wsb = Get-Content -Raw -LiteralPath "$env:RUNNER_TEMP\test.wsb"
+          $c = $wsb.Configuration
+          $want = Join-Path $env:RUNNER_TEMP "$env:TEST_DIR\crabwave-$env:VERSION-${{ matrix.target }}"
+          $m = $c.MappedFolders.MappedFolder
+          $checks = [ordered]@{
+            'one mapped folder'      = @($m).Count -eq 1
+            'HostFolder'             = $m.HostFolder -ceq $want
+            'ReadOnly'               = $m.ReadOnly -eq 'true'
+            'Networking'             = $c.Networking -eq 'Enable'
+            'vGPU'                   = $c.vGPU -eq 'Disable'
+            'ClipboardRedirection'   = $c.ClipboardRedirection -eq 'Enable'
+            'PrinterRedirection'     = $c.PrinterRedirection -eq 'Disable'
+            'AudioInput'             = $c.AudioInput -eq 'Disable'
+            'VideoInput'             = $c.VideoInput -eq 'Disable'
+            'ProtectedClient'        = $c.ProtectedClient -eq 'Enable'
+            'LogonCommand'           = $c.LogonCommand.Command -like "*$($m.SandboxFolder)\sandbox-start.cmd"
+          }
+          $checks.GetEnumerator() | ForEach-Object { "{0,-22} {1}" -f $_.Key, $(if ($_.Value) { 'ok' } else { 'FAILED' }) }
+          if ($checks.Values -contains $false) { throw "the .wsb isn't what crabwave-sandbox.cmd should write" }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Packaging
+- **The Windows zip includes mpv and yt-dlp** (pinned versions, checked by SHA-256 when the
+  release is built; licenses in `THIRD-PARTY.md`), plus a Vulkan loader mpv needs on PCs without one.
+- **`crabwave-sandbox.cmd`** runs crabwave in Windows Sandbox (Pro/Enterprise/Education): the
+  folder is mapped read-only, and closing the window wipes everything.
+- **`crabwave.cmd`** runs it portably with the bundled tools (Windows Home), installing nothing.
+- The release workflow also runs on pull requests that touch packaging: it builds and tests the
+  bundles without publishing anything.
 - **Flatpak for Linux** (`crabwave-…-x86_64.flatpak` on each release). It bundles mpv (audio
   only) and yt-dlp, and gets only the network and sound: no access to your files.
   Built offline from `packaging/flatpak`.
