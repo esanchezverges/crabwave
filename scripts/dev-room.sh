@@ -44,7 +44,8 @@ if [ "$silent" = 1 ]; then
 fi
 
 # Separate caches: peers on one machine would otherwise download into the same files.
-peer() { echo "PATH='$path' XDG_CACHE_HOME='$work/$1' '$bin' $2 --name $1 --local $plain; read -r -p 'press enter to close'"; }
+# Separate config dirs too, so the dev host doesn't use (or create) your real host key.
+peer() { echo "PATH='$path' XDG_CACHE_HOME='$work/$1' XDG_CONFIG_HOME='$work/$1-config' '$bin' $2 --name $1 --local $plain; read -r -p 'press enter to close'"; }
 
 tmux new-session -d -s "$session" -x 200 -y 50 "$(peer host host)"
 
@@ -53,7 +54,7 @@ for _ in $(seq 50); do
   # The host prints the ticket before its UI takes over the screen: -a reads the screen
   # saved behind the UI, -J joins the ticket if it wrapped.
   ticket=$( { tmux capture-pane -p -J -t "$session"; tmux capture-pane -p -J -a -t "$session" 2>/dev/null; } \
-    | grep -m1 '^cw1' || true)
+    | grep -m1 '^cw2' || true)
   [ -n "$ticket" ] && break
   sleep 0.2
 done

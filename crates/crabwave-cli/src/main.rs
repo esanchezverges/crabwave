@@ -38,8 +38,15 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         query: Vec<String>,
     },
-    /// Open a room and print a ticket for friends to join.
+    /// Open a room and print a ticket for friends to join. The ticket stays the same
+    /// across sessions (the host key is kept in your config directory).
     Host {
+        /// Make a completely new ticket (new address and secret): old tickets stop working.
+        #[arg(long)]
+        new_ticket: bool,
+        /// Make a new room secret only: old tickets stop working, the address stays.
+        #[arg(long, conflicts_with = "new_ticket")]
+        new_secret: bool,
         #[command(flatten)]
         room: RoomArgs,
     },
@@ -101,10 +108,20 @@ async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Play { query } => play(&query.join(" ")).await,
         Command::Doctor => doctor::run().await,
-        Command::Host { room } => {
+        Command::Host {
+            new_ticket,
+            new_secret,
+            room,
+        } => {
+            let rotate = match (new_ticket, new_secret) {
+                (true, _) => crabwave_net::Rotate::All,
+                (_, true) => crabwave_net::Rotate::Secret,
+                _ => crabwave_net::Rotate::Nothing,
+            };
+            let keys = crabwave_net::load_host_keys(&crabwave_net::default_config_dir()?, rotate)?;
             eprintln!("opening room…");
             let (ticket, mut link, handle) =
-                crabwave_net::host(&room.name(), room.network()).await?;
+                crabwave_net::host(&room.name(), room.network(), keys).await?;
             println!(
                 "room open. share this ticket:\n\n{ticket}\n\nfriends join with: crabwave join <ticket>\n"
             );
