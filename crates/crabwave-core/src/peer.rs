@@ -344,7 +344,7 @@ impl Peer {
                 || self
                     .last_seek_at
                     .is_none_or(|t| now - t >= SEEK_COOLDOWN_MS);
-            if (observed - position).abs() > tolerance && cooled_down {
+            if observed.saturating_sub(position).saturating_abs() > tolerance && cooled_down {
                 out.push(PeerEffect::Player(PlayerCmd::Seek(position)));
                 self.last_seek_at = Some(now);
             }
@@ -441,6 +441,31 @@ mod tests {
             let mut peer = Peer::new(0);
             assert_eq!(peer.handle(Message::Queue(bad), 0), warning);
             assert_eq!(peer.queue(), &QueueState::default());
+        }
+    }
+
+    #[test]
+    fn extreme_positions_do_not_overflow() {
+        let mut peer = Peer::new(0);
+        peer.tick(0, None);
+        peer.handle(
+            Message::Pong {
+                sent_at: 0,
+                host_time: 0,
+            },
+            0,
+        );
+        let mut q = queue(1, "a", &[]);
+        q.now_playing.as_mut().unwrap().anchor = Some(Anchor {
+            at: i64::MIN,
+            position_ms: i64::MAX,
+            paused: false,
+        });
+        peer.handle(Message::Queue(q), 0);
+        peer.download_finished(TrackId("youtube:a".into()), 0);
+        peer.tick(10, None); // loads
+        for observed in [i64::MIN, -1, i64::MAX] {
+            peer.tick(2_000, Some(observed));
         }
     }
 
