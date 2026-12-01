@@ -15,3 +15,5 @@ crabwave-core.workspace = true
 crabwave-fetch.workspace = true
 crabwave-mpv.workspace = true
 tokio.workspace = true
+clap.workspace = true
+crabwave-net.workspace = true

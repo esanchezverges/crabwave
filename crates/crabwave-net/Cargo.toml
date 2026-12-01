@@ -1,0 +1,14 @@
+[package]
+name = "crabwave-net"
+description = "Peer-to-peer rooms for crabwave over iroh: tickets, handshake, framing, leader task"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crabwave-core.workspace = true
+data-encoding.workspace = true
+iroh.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

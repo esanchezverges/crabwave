@@ -35,6 +35,10 @@ Read `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` before changing behaviour.
 - To try `crabwave play` without sound, put a wrapper named `mpv` first on `PATH` that runs
   `/usr/bin/mpv --ao=null "$@"`.
 
+- iroh is pinned to `=1.5.0`; its source is in `~/.cargo/registry/src/*/iroh-1.5.0`.
+- To try rooms locally: run `crabwave host` / `crabwave join <ticket>` in tmux panes and drive
+  them with `tmux send-keys` / `capture-pane`.
+
 ## Things only the human can verify
 
 Real NAT traversal across different networks, and whether playback *sounds* in sync.
