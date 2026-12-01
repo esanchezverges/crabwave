@@ -5,7 +5,8 @@ Read `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` before changing behaviour.
 
 ## Commands
 
-- `cargo test`: all tests (unit + simulated multi-peer rooms). Must pass before every commit.
+- `cargo test`: all tests (unit, simulated multi-peer rooms, headless mpv). Must pass before every commit.
+- `cargo test -- --ignored`: also tests that hit the network through real yt-dlp.
 - `cargo clippy --all-targets -- -D warnings`: must be clean.
 - `cargo fmt --all`: runs automatically after edits via `.claude/settings.json`.
 
@@ -29,7 +30,10 @@ Read `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` before changing behaviour.
   actual source in `~/.cargo/registry/src/` or docs.rs for that version. Do not rely on
   memory of the API.
 - Runtime tools: `mpv` (controlled over its JSON IPC socket) and `yt-dlp` (subprocess).
-  For headless tests: `mpv --idle --ao=null --input-ipc-server=<socket>`.
+  For headless tests: `mpv --idle --ao=null --input-ipc-server=<socket>`. Beware: with
+  `--ao=null`, positions read while paused after a seek are ~180 ms low (see ARCHITECTURE).
+- To try `crabwave play` without sound, put a wrapper named `mpv` first on `PATH` that runs
+  `/usr/bin/mpv --ao=null "$@"`.
 
 ## Things only the human can verify
 

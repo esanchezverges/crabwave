@@ -1,0 +1,98 @@
+//! Runs a real mpv with `--ao=null` against a generated WAV file. Skips if mpv is missing.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
+use crabwave_mpv::Mpv;
+use tokio::time::sleep;
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crabwave-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 8 kHz mono 16-bit sine wave.
+fn write_wav(path: &Path, seconds: u32) -> std::io::Result<()> {
+    let rate = 8_000u32;
+    let samples = rate * seconds;
+    let mut out = Vec::with_capacity(44 + samples as usize * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(samples * 2).to_le_bytes());
+    for i in 0..samples {
+        let s = ((i as f64 * 440.0 * std::f64::consts::TAU / rate as f64).sin() * 8_000.0) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, out)
+}
+
+async fn wait_for_position(mpv: &Mpv) -> Result<i64> {
+    for _ in 0..100 {
+        if let Some(p) = mpv.position_ms().await? {
+            return Ok(p);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("mpv never reported a position")
+}
+
+fn assert_near(actual: i64, expected: i64, tolerance: i64) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "position {actual}, expected {expected} ± {tolerance}"
+    );
+}
+
+#[tokio::test]
+async fn load_seek_pause_and_stop() -> Result<()> {
+    if std::process::Command::new("mpv")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: mpv not installed");
+        return Ok(());
+    }
+    let dir = scratch_dir("mpv");
+    let wav = dir.join("tone.wav");
+    write_wav(&wav, 10)?;
+
+    let (mpv, _events) = Mpv::spawn(&dir.join("mpv.sock"), &["--ao=null"]).await?;
+    assert_eq!(mpv.position_ms().await?, None, "nothing loaded yet");
+
+    mpv.load(&wav, 2_000, true).await?;
+    assert_near(wait_for_position(&mpv).await?, 2_000, 30);
+    sleep(Duration::from_millis(300)).await;
+    assert_near(mpv.position_ms().await?.unwrap(), 2_000, 30); // still paused
+
+    mpv.set_paused(false).await?;
+    sleep(Duration::from_millis(500)).await;
+    assert_near(mpv.position_ms().await?.unwrap(), 2_500, 150);
+
+    mpv.set_paused(true).await?;
+    mpv.seek(7_000).await?;
+    // Check after resuming: while paused after a seek, `--ao=null` reports the
+    // position minus its fake ~180 ms buffer (real outputs report it exactly).
+    mpv.set_paused(false).await?;
+    sleep(Duration::from_millis(300)).await;
+    assert_near(mpv.position_ms().await?.unwrap(), 7_300, 150);
+
+    mpv.stop().await?;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(mpv.position_ms().await?, None, "stopped");
+
+    mpv.quit().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

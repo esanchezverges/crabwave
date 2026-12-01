@@ -10,4 +10,8 @@ name = "crabwave"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 crabwave-core.workspace = true
+crabwave-fetch.workspace = true
+crabwave-mpv.workspace = true
+tokio.workspace = true

@@ -1,13 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/crabwave-core", "crates/crabwave-cli"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 crabwave-core = { path = "crates/crabwave-core" }
+crabwave-fetch = { path = "crates/crabwave-fetch" }
+crabwave-mpv = { path = "crates/crabwave-mpv" }
+anyhow = "1.0.105"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1.54.1", features = ["full"] }
