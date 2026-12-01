@@ -142,12 +142,17 @@ async fn session(
                     Input::Empty => None,
                     Input::Chat(text) => Some(Message::Chat { from: link.me.clone(), text }),
                     Input::Add(query) => {
-                        app.info(format!("* searching for {query:?}…"));
-                        let (cache, done) = (cache.clone(), done_tx.clone());
-                        tokio::spawn(async move {
-                            let result = cache.resolve(&query).await;
-                            let _ = done.send(Done::Resolved { query, result });
-                        });
+                        // Refused links are reported at once; `resolve` checks again.
+                        if let Err(why) = crabwave_fetch::search_target(&query) {
+                            app.error(format!("* {why}. Or type search terms."));
+                        } else {
+                            app.info(format!("* searching for {query:?}…"));
+                            let (cache, done) = (cache.clone(), done_tx.clone());
+                            tokio::spawn(async move {
+                                let result = cache.resolve(&query).await;
+                                let _ = done.send(Done::Resolved { query, result });
+                            });
+                        }
                         None
                     }
                     Input::Skip => Some(Message::Skip),
