@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>io.github.esanchezverges.Crabwave</id>
+  <name>crabwave</name>
+  <summary>Listen to a shared music queue with friends, peer to peer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      A terminal app for listening together: chat, a shared queue and synced playback.
+      Every peer downloads and plays the tracks locally; only small sync messages travel
+      between you, with no server.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/esanchezverges/crabwave</url>
+  <url type="bugtracker">https://github.com/esanchezverges/crabwave/issues</url>
+  <developer id="io.github.esanchezverges">
+    <name>Eric</name>
+  </developer>
+  <provides>
+    <binary>crabwave</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-01"/>
+  </releases>
+</component>

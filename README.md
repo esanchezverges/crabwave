@@ -37,11 +37,27 @@ folder to remove it. crabwave keeps your room identity and its download cache in
 `%LOCALAPPDATA%\crabwave`; delete that too to remove everything. Update the bundled yt-dlp
 with `yt-dlp -U` in that console when downloads start failing.
 
-### Linux
+### Linux: Flatpak
+
+Download `crabwave-…-x86_64.flatpak`. It includes mpv and yt-dlp. Then:
+
+```sh
+flatpak install --user crabwave-…-x86_64.flatpak   # pulls the Freedesktop runtime from Flathub
+flatpak run io.github.esanchezverges.Crabwave join <ticket>
+```
+
+**Isolated:** crabwave sees none of your files, devices or desktop session; it only gets the
+network and sound. Its room identity and cache live in
+`~/.var/app/io.github.esanchezverges.Crabwave/`, so your ticket stays the same.
+**Updates:** yt-dlp can't update itself inside the Flatpak; install the next release's
+bundle when downloads start failing.
+`alias crabwave='flatpak run io.github.esanchezverges.Crabwave'` saves typing.
+
+### Linux: plain binary
 
 Download `crabwave-…-x86_64-unknown-linux-musl.tar.gz` (any distro), unpack it, put
 `crabwave` on your `PATH`, and install mpv and yt-dlp (below). **Not sandboxed:** it runs
-as you. A Flatpak, which only gets the network and sound, is coming.
+as you.
 
 ### Plain binary (Linux, or Windows with your own mpv and yt-dlp)
 

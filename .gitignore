@@ -1,2 +1,6 @@
 /target
 .claude/settings.local.json
+/build-dir/
+/.flatpak-builder/
+/repo/
+*.flatpak

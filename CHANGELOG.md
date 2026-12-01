@@ -10,6 +10,9 @@
 - **`crabwave.cmd`** runs it portably with the bundled tools (Windows Home), installing nothing.
 - The release workflow also runs on pull requests that touch packaging: it builds and tests the
   bundles without publishing anything.
+- **Flatpak for Linux** (`crabwave-…-x86_64.flatpak` on each release). It bundles mpv (audio
+  only) and yt-dlp, and gets only the network and sound: no access to your files.
+  Built offline from `packaging/flatpak`.
 
 ## 0.2.0
 
