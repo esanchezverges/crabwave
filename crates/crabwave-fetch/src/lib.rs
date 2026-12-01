@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use crabwave_core::link;
-use crabwave_core::protocol::{MAX_TRACK_MS, TrackId, TrackRef};
+use crabwave_core::protocol::{MAX_TRACK_MS, TrackId, TrackRef, sanitize_display};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -251,7 +251,10 @@ impl Cache {
         // yt-dlp is gone (and reaped): its process group id may be reused from now on.
         attempt.tree.release();
         if !status.success() {
-            bail!("yt-dlp failed: {}", stderr.await.unwrap_or_default());
+            bail!(
+                "yt-dlp failed: {}",
+                safe_text(&stderr.await.unwrap_or_default())
+            );
         }
         let file = attempt
             .finished(&stem)
@@ -299,7 +302,7 @@ impl Cache {
         if !out.status.success() {
             bail!(
                 "yt-dlp could not resolve {query:?}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                safe_text(&String::from_utf8_lossy(&out.stderr))
             );
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -396,6 +399,24 @@ pub fn search_target(query: &str) -> Result<String> {
 fn track_id_of(line: &str) -> Option<TrackId> {
     let (key, id) = line.trim().split_once(':')?;
     (!key.is_empty() && !id.is_empty()).then(|| TrackId(format!("{}:{id}", key.to_lowercase())))
+}
+
+/// yt-dlp's output (it echoes titles and remote error pages) made safe for a terminal, for
+/// error messages that may be printed as is (`crabwave play`): one line, no control or
+/// invisible characters, at most 1000 chars.
+fn safe_text(text: &str) -> String {
+    let flat: String = text
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    sanitize_display(&flat, 1_000)
 }
 
 /// Reads a child's pipe to the end in the background.
@@ -1041,9 +1062,12 @@ wait"#;
         assert_eq!(cache_entries(&cache), [name]);
         std::fs::remove_dir_all(dir).unwrap();
 
-        let (cache, dir) = fake_cache("err", "echo 'ERROR: gone' >&2; exit 1", short_limits());
-        let err = cache.download(&song()).await.unwrap_err();
-        assert!(format!("{err:#}").contains("ERROR: gone"), "{err:#}");
+        let body = r#"printf 'ERROR: gone\033]0;pwned\007\n\033[2Jagain' >&2; exit 1"#;
+        let (cache, dir) = fake_cache("err", body, short_limits());
+        let err = format!("{:#}", cache.download(&song()).await.unwrap_err());
+        // stderr is kept, but as one terminal-safe line.
+        assert!(err.contains("ERROR: gone]0;pwned [2Jagain"), "{err:?}");
+        assert!(!err.chars().any(char::is_control), "{err:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
