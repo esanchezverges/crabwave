@@ -52,8 +52,9 @@ impl RoomSecret {
             _ => None,
         };
         let mut bytes = [0; 16];
-        for (i, pair) in s.chunks_exact(2).enumerate() {
-            bytes[i] = nibble(pair[0])? << 4 | nibble(pair[1])?;
+        let (pairs, _) = s.as_chunks::<2>(); // length checked above: no remainder
+        for (byte, [hi, lo]) in bytes.iter_mut().zip(pairs) {
+            *byte = nibble(*hi)? << 4 | nibble(*lo)?;
         }
         Some(Self(bytes))
     }
