@@ -35,6 +35,9 @@ pub struct Peer {
     queue: QueueState,
     requested: HashSet<TrackId>,
     available: HashSet<TrackId>,
+    /// Queued tracks we told the leader we have. The leader forgets a track once it leaves
+    /// the queue, so we do too, and announce it again if it is queued again.
+    announced: HashSet<TrackId>,
     /// What we last told the player (not what it reports).
     loaded: Option<TrackId>,
     paused: bool,
@@ -49,6 +52,7 @@ impl Peer {
             queue: QueueState::default(),
             requested: HashSet::new(),
             available: HashSet::new(),
+            announced: HashSet::new(),
             loaded: None,
             paused: false,
             last_seek_at: None,
@@ -71,17 +75,20 @@ impl Peer {
                     return vec![];
                 }
                 self.queue = state;
+                let queued: HashSet<TrackId> =
+                    queued_tracks(&self.queue).map(|t| t.id.clone()).collect();
+                self.announced.retain(|id| queued.contains(id));
                 // Download the current track first, then prefetch the rest in order.
-                let items = self
-                    .queue
-                    .now_playing
-                    .iter()
-                    .map(|np| &np.item)
-                    .chain(&self.queue.upcoming);
                 let mut out = Vec::new();
-                for item in items {
-                    if self.requested.insert(item.track.id.clone()) {
-                        out.push(PeerEffect::Download(item.track.clone()));
+                for track in queued_tracks(&self.queue) {
+                    if self.requested.insert(track.id.clone()) {
+                        out.push(PeerEffect::Download(track.clone()));
+                    } else if self.available.contains(&track.id)
+                        && self.announced.insert(track.id.clone())
+                    {
+                        out.push(PeerEffect::ToLeader(Message::Ready {
+                            track: track.id.clone(),
+                        }));
                     }
                 }
                 out
@@ -97,7 +104,12 @@ impl Peer {
 
     pub fn download_finished(&mut self, track: TrackId) -> Vec<PeerEffect> {
         self.available.insert(track.clone());
-        vec![PeerEffect::ToLeader(Message::Ready { track })]
+        let queued = queued_tracks(&self.queue).any(|t| t.id == track);
+        if queued && self.announced.insert(track.clone()) {
+            vec![PeerEffect::ToLeader(Message::Ready { track })]
+        } else {
+            vec![] // announced when it is queued again
+        }
     }
 
     /// Call regularly (e.g. every 50 ms) with the position the player reports.
@@ -167,4 +179,14 @@ impl Peer {
         }
         out
     }
+}
+
+/// The current track, then the upcoming ones, in order.
+fn queued_tracks(queue: &QueueState) -> impl Iterator<Item = &TrackRef> {
+    queue
+        .now_playing
+        .iter()
+        .map(|np| &np.item)
+        .chain(&queue.upcoming)
+        .map(|item| &item.track)
 }

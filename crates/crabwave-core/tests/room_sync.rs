@@ -4,7 +4,7 @@ mod common;
 
 use common::{PeerSpec, Sim, track};
 use crabwave_core::peer::DRIFT_THRESHOLD_MS;
-use crabwave_core::protocol::{Message, PeerId, TrackId};
+use crabwave_core::protocol::{MAX_FRAME, MAX_UPCOMING, MAX_URL, Message, PeerId, TrackId};
 
 /// Host plus two friends with skewed clocks, different latencies and download speeds.
 fn room() -> Sim {
@@ -197,4 +197,43 @@ fn chat_is_relayed_to_everyone_with_the_real_sender() {
         .filter(|(_, from, text)| *from == ana && text == "hola")
         .collect();
     assert_eq!(received.len(), 3);
+}
+
+#[test]
+fn re_queued_track_starts_without_waiting_for_the_ready_timeout() {
+    let mut sim = room();
+    add(&mut sim, "ana", "song", 5_000);
+    sim.run_for(15_000);
+    assert_eq!(sim.now_playing(), None, "song should have ended");
+
+    // Everyone still has it cached; the leader forgot who was ready when it left the queue.
+    add(&mut sim, "ben", "song", 5_000);
+    sim.run_for(2_500);
+    assert_eq!(sim.now_playing(), tid("song"));
+    assert!(
+        sim.position("host").unwrap() > 0,
+        "should start right away, not after the ready timeout"
+    );
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn a_member_cannot_grow_the_queue_past_a_frame() {
+    let mut sim = room();
+    let mut huge = track("huge", 60_000);
+    huge.url = "x".repeat(MAX_URL + 1);
+    sim.send("ana", Message::Add { track: huge });
+    for i in 0..MAX_UPCOMING + 10 {
+        add(&mut sim, "ana", &format!("t{i}"), 60_000);
+    }
+    sim.run_for(8_000);
+
+    let queue = sim.queue();
+    assert_eq!(sim.now_playing(), tid("t0"), "oversized track was dropped");
+    assert_eq!(queue.upcoming.len(), MAX_UPCOMING);
+    let len = serde_json::to_vec(&Message::Queue(queue.clone()))
+        .unwrap()
+        .len();
+    assert!(len <= MAX_FRAME, "{len} bytes");
+    assert!(sim.position("ben").unwrap() > 0, "room keeps playing");
 }

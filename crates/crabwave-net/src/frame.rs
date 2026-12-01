@@ -3,11 +3,9 @@
 use std::io::ErrorKind;
 
 use anyhow::{Context, Result, ensure};
+pub use crabwave_core::protocol::MAX_FRAME;
 use crabwave_core::protocol::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-/// Largest accepted frame body. Peers sending more are disconnected.
-pub const MAX_FRAME: usize = 64 * 1024;
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> Result<()> {
     let body = serde_json::to_vec(msg)?;

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, ensure};
-use crabwave_core::protocol::PeerId;
+use crabwave_core::protocol::{PeerId, is_unsafe_display_char};
 
 pub const MAX_NAME_CHARS: usize = 32;
 
@@ -16,8 +16,8 @@ pub fn validate_name(raw: &str) -> Result<String> {
         "name is longer than {MAX_NAME_CHARS} characters"
     );
     ensure!(
-        !name.chars().any(char::is_control),
-        "name contains control characters"
+        !name.chars().any(is_unsafe_display_char),
+        "name contains control or invisible characters"
     );
     Ok(name.to_owned())
 }
@@ -46,6 +46,11 @@ mod tests {
         assert!(validate_name("   ").is_err());
         assert!(validate_name(&"x".repeat(33)).is_err());
         assert!(validate_name("evil\u{1b}[2J").is_err());
+        assert!(
+            validate_name("ana\u{200B}").is_err(),
+            "zero-width look-alike"
+        );
+        assert!(validate_name("\u{202E}ana").is_err(), "bidi override");
     }
 
     #[test]

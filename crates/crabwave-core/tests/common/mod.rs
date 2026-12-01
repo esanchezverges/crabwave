@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use crabwave_core::leader::{Leader, LeaderEffect};
 use crabwave_core::peer::{Peer, PeerEffect};
 use crabwave_core::player::PlayerCmd;
-use crabwave_core::protocol::{Message, PeerId, TrackId, TrackRef};
+use crabwave_core::protocol::{Message, PeerId, QueueState, TrackId, TrackRef};
 
 pub const STEP_MS: i64 = 10;
 
@@ -310,6 +310,11 @@ impl Sim {
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
             }
         }
+    }
+
+    /// The leader's authoritative queue.
+    pub fn queue(&self) -> &QueueState {
+        self.leader.state()
     }
 
     pub fn now_playing(&self) -> Option<TrackId> {

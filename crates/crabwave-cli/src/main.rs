@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::player::PlayerCmd;
-use crabwave_core::protocol::{Message, PeerId};
+use crabwave_core::protocol::{MAX_TITLE_CHARS, Message, PeerId, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::{Link, Network, Ticket};
@@ -103,7 +104,7 @@ async fn main() -> Result<()> {
 
 /// Line-based chat over a room link. Shared by host and joiners.
 async fn chat(link: &mut Link) -> Result<()> {
-    println!("you are {}. type to chat, /quit to leave.", link.me.0);
+    println!("you are {}. type to chat, /quit to leave.", show(&link.me));
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut roster: Vec<PeerId> = Vec::new();
     loop {
@@ -121,17 +122,19 @@ async fn chat(link: &mut Link) -> Result<()> {
                     println!("* disconnected from the room");
                     return Ok(());
                 }
-                Some(Message::Chat { from, text }) => println!("[{}] {text}", from.0),
+                Some(Message::Chat { from, text }) => {
+                    println!("[{}] {}", show(&from), sanitize_display(&text, MAX_CHAT_LEN));
+                }
                 Some(Message::Roster { peers }) => {
                     if roster.is_empty() {
-                        let names: Vec<&str> = peers.iter().map(|p| p.0.as_str()).collect();
+                        let names: Vec<String> = peers.iter().map(show).collect();
                         println!("* in the room: {}", names.join(", "));
                     } else {
                         for p in peers.iter().filter(|p| !roster.contains(p)) {
-                            println!("* {} joined", p.0);
+                            println!("* {} joined", show(p));
                         }
                         for p in roster.iter().filter(|p| !peers.contains(p)) {
-                            println!("* {} left", p.0);
+                            println!("* {} left", show(p));
                         }
                     }
                     roster = peers;
@@ -140,6 +143,12 @@ async fn chat(link: &mut Link) -> Result<()> {
             },
         }
     }
+}
+
+/// A peer name as safe terminal text. The host validates names, but a joiner should not
+/// have to trust the host with its terminal.
+fn show(peer: &PeerId) -> String {
+    sanitize_display(&peer.0, 64)
 }
 
 async fn play(query: &str) -> Result<()> {
@@ -151,7 +160,10 @@ async fn play(query: &str) -> Result<()> {
         .duration_ms
         .map(clock)
         .unwrap_or_else(|| "live".into());
-    println!("♪ {} [{length}]", track.title);
+    println!(
+        "♪ {} [{length}]",
+        sanitize_display(&track.title, MAX_TITLE_CHARS)
+    );
 
     eprintln!("downloading…");
     cache.download(&track).await?;

@@ -6,7 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::protocol::{
-    Anchor, HostMs, Message, NowPlaying, PeerId, QueueItem, QueueState, TrackId,
+    Anchor, HostMs, MAX_UPCOMING, Message, NowPlaying, PeerId, QueueItem, QueueState, TrackId,
+    sanitize_display,
 };
 
 /// Delay between "everyone is ready" and the first sample, so the start
@@ -28,6 +29,7 @@ pub enum LeaderEffect {
 pub struct Leader {
     peers: BTreeSet<PeerId>,
     state: QueueState,
+    /// Who has which queued track. Only holds ids that are in the queue.
     ready: HashMap<TrackId, HashSet<PeerId>>,
     /// Host time at which the current track became current.
     current_since: HostMs,
@@ -86,13 +88,9 @@ impl Leader {
         }
         let changed = match msg {
             Message::Chat { text, .. } => {
-                // Never trust the sender's claimed `from`.
-                // Control chars could inject terminal escape sequences on other peers.
-                let text = text
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(MAX_CHAT_LEN)
-                    .collect();
+                // Never trust the sender's claimed `from`. Control chars could inject
+                // terminal escape sequences on other peers; invisible ones spoof text.
+                let text = sanitize_display(&text, MAX_CHAT_LEN);
                 return vec![LeaderEffect::Broadcast(Message::Chat {
                     from: from.clone(),
                     text,
@@ -108,6 +106,13 @@ impl Leader {
                 }];
             }
             Message::Add { track } => {
+                // A full or oversized queue would no longer fit in a frame.
+                let Some(track) = track.validated() else {
+                    return vec![];
+                };
+                if self.state.upcoming.len() >= MAX_UPCOMING {
+                    return vec![];
+                }
                 self.state.upcoming.push(QueueItem {
                     track,
                     added_by: from.clone(),
@@ -127,6 +132,10 @@ impl Leader {
             Message::Pause => self.pause(now),
             Message::Resume => self.resume(now),
             Message::Ready { track } => {
+                // Unknown ids would grow `ready` forever.
+                if !self.is_queued(&track) {
+                    return vec![];
+                }
                 let newly_ready = self.ready.entry(track).or_default().insert(from.clone());
                 newly_ready && self.try_start(now, false)
             }
@@ -165,6 +174,22 @@ impl Leader {
             // Peers may have prefetched it already.
             self.try_start(now, false);
         }
+        // Forget tracks that left the queue. Peers re-announce them if they come back.
+        let queued: HashSet<TrackId> = self.queued_ids().cloned().collect();
+        self.ready.retain(|id, _| queued.contains(id));
+    }
+
+    fn queued_ids(&self) -> impl Iterator<Item = &TrackId> {
+        self.state
+            .now_playing
+            .iter()
+            .map(|np| &np.item)
+            .chain(&self.state.upcoming)
+            .map(|item| &item.track.id)
+    }
+
+    fn is_queued(&self, track: &TrackId) -> bool {
+        self.queued_ids().any(|id| id == track)
     }
 
     /// Schedules the current track if it is waiting and every peer is ready (or `force`).
@@ -329,6 +354,40 @@ mod tests {
                 text: "hi[2J there".into()
             })]
         );
+    }
+
+    #[test]
+    fn invalid_tracks_and_a_full_queue_are_rejected() {
+        let mut l = Leader::new(peer("host"));
+        let mut long = add("t");
+        if let Message::Add { track } = &mut long {
+            track.url = "x".repeat(crate::protocol::MAX_URL + 1);
+        }
+        assert!(l.handle(&peer("host"), long, 0).is_empty());
+        for i in 0..=MAX_UPCOMING + 5 {
+            l.handle(&peer("host"), add(&format!("t{i}")), 0);
+        }
+        assert_eq!(l.state().upcoming.len(), MAX_UPCOMING);
+    }
+
+    #[test]
+    fn ready_is_only_kept_for_queued_tracks() {
+        let mut l = Leader::new(peer("host"));
+        l.peer_joined(peer("ana"), 0);
+        for i in 0..1_000 {
+            assert!(
+                l.handle(&peer("ana"), ready(&format!("junk{i}")), 0)
+                    .is_empty()
+            );
+        }
+        assert!(l.ready.is_empty());
+
+        l.handle(&peer("host"), add("a"), 0);
+        l.handle(&peer("host"), add("b"), 0);
+        l.handle(&peer("ana"), ready("a"), 0);
+        l.handle(&peer("ana"), ready("b"), 0);
+        l.handle(&peer("host"), Message::Skip, 10);
+        assert_eq!(l.ready.keys().collect::<Vec<_>>(), [&TrackId("b".into())]);
     }
 
     #[test]

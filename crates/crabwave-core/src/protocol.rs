@@ -7,6 +7,40 @@ pub type HostMs = i64;
 /// Milliseconds on a peer's own clock.
 pub type LocalMs = i64;
 
+/// Largest frame body on the wire. Every message, including a full [`QueueState`], must fit.
+pub const MAX_FRAME: usize = 64 * 1024;
+/// Tracks waiting after the current one. With the per-field limits below, a full queue
+/// stays under [`MAX_FRAME`] (checked by a test).
+pub const MAX_UPCOMING: usize = 32;
+/// [`TrackId`]: printable ASCII, at most this many bytes.
+pub const MAX_TRACK_ID: usize = 64;
+/// [`TrackRef::url`]: printable ASCII, at most this many bytes.
+pub const MAX_URL: usize = 512;
+/// [`TrackRef::title`]: truncated to this many characters.
+pub const MAX_TITLE_CHARS: usize = 100;
+
+/// Characters that must never reach a terminal from another peer: control characters
+/// (escape sequences, newlines) and invisible formatting characters (bidi overrides,
+/// zero-width characters) that make text look different from what it is.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+            | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}')
+}
+
+/// `text` without [unsafe characters](is_unsafe_display_char), cut to `max_chars`.
+pub fn sanitize_display(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|&c| !is_unsafe_display_char(c))
+        .take(max_chars)
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PeerId(pub String);
 
@@ -22,6 +56,23 @@ pub struct TrackRef {
     pub title: String,
     /// Needed for the leader to auto-advance. `None` means "play until skipped".
     pub duration_ms: Option<i64>,
+}
+
+impl TrackRef {
+    /// Checks a track received from a peer: `None` if the id or url is empty, too long or
+    /// not printable ASCII. The title is [sanitized](sanitize_display) and truncated.
+    pub fn validated(self) -> Option<TrackRef> {
+        let ascii_field = |s: &str, max: usize| {
+            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+        };
+        if !ascii_field(&self.id.0, MAX_TRACK_ID) || !ascii_field(&self.url, MAX_URL) {
+            return None;
+        }
+        Some(TrackRef {
+            title: sanitize_display(&self.title, MAX_TITLE_CHARS),
+            ..self
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,5 +181,64 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""type":"queue""#));
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn worst_case_full_queue_fits_in_a_frame() {
+        // `"` doubles when JSON-escaped; 4-byte chars are the largest non-escaped ones.
+        let item = QueueItem {
+            track: TrackRef {
+                id: TrackId("\"".repeat(MAX_TRACK_ID)),
+                url: "\"".repeat(MAX_URL),
+                title: "🦀".repeat(MAX_TITLE_CHARS),
+                duration_ms: Some(i64::MIN),
+            },
+            // Display names: at most 32 chars (crabwave-net), plus a `-NN` suffix.
+            added_by: PeerId(format!("{}-99", "🦀".repeat(32))),
+        };
+        assert_eq!(item.track.clone().validated(), Some(item.track.clone()));
+        let msg = Message::Queue(QueueState {
+            version: u64::MAX,
+            now_playing: Some(NowPlaying {
+                item: item.clone(),
+                anchor: Some(Anchor {
+                    at: i64::MIN,
+                    position_ms: i64::MIN,
+                    paused: false,
+                }),
+            }),
+            upcoming: vec![item; MAX_UPCOMING],
+        });
+        let len = serde_json::to_vec(&msg).unwrap().len();
+        assert!(len <= MAX_FRAME, "{len} bytes");
+    }
+
+    #[test]
+    fn tracks_are_validated() {
+        let good = TrackRef {
+            id: TrackId("youtube:abc".into()),
+            url: "https://youtu.be/abc".into(),
+            title: "A\u{1b}[2J \u{202E}song".into(),
+            duration_ms: None,
+        };
+        assert_eq!(good.clone().validated().unwrap().title, "A[2J song");
+        let bad = |f: fn(&mut TrackRef)| {
+            let mut t = good.clone();
+            f(&mut t);
+            t.validated()
+        };
+        assert!(bad(|t| t.id.0.clear()).is_none());
+        assert!(bad(|t| t.id.0 = "a b".into()).is_none());
+        assert!(bad(|t| t.id.0 = "x".repeat(MAX_TRACK_ID + 1)).is_none());
+        assert!(bad(|t| t.url = "x".repeat(MAX_URL + 1)).is_none());
+        assert!(bad(|t| t.url = "https://ex.com/\n".into()).is_none());
+        assert!(bad(|t| t.title = "t".repeat(500)).is_some());
+    }
+
+    #[test]
+    fn display_text_loses_escapes_and_invisible_characters() {
+        let text = "hi\u{1b}[2J\n \u{202E}evil\u{200B} 🦀 Ñandú";
+        assert_eq!(sanitize_display(text, 100), "hi[2J evil 🦀 Ñandú");
+        assert_eq!(sanitize_display("abcdef", 3), "abc");
     }
 }
