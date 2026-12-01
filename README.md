@@ -15,6 +15,9 @@ a full-screen terminal UI. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    - **Windows**: `crabwave-…-x86_64-pc-windows-msvc.zip`
 
    Unpack it and put `crabwave` / `crabwave.exe` somewhere on your `PATH`.
+
+   Optional: check that the download really came from this repo's CI (needs the GitHub CLI):
+   `gh attestation verify <downloaded file> --repo esanchezverges/crabwave`.
 2. Install the two tools crabwave drives:
 
    | System | Command |
