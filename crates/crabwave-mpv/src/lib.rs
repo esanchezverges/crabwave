@@ -49,6 +49,9 @@ impl Mpv {
         ipc::cleanup(&address);
         let mut child = Command::new(program())
             .args(["--idle=yes", "--no-video", "--no-terminal", "--no-config"])
+            // Own entry in the system volume mixer, so per-app settings saved for the
+            // user's regular mpv (volume, balance) don't apply to crabwave.
+            .arg("--audio-client-name=crabwave")
             .arg(format!("--input-ipc-server={address}"))
             .args(extra_args)
             .stdin(Stdio::null())
