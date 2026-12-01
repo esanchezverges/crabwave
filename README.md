@@ -42,14 +42,25 @@ cargo run -- play daft punk around the world      # search terms work too
 
 Controls: `p` pause/resume, `s <seconds>` seek, enter shows the position, `q` quits.
 
-Open a room and chat with friends (no server, no port forwarding):
+Open a room and listen together (no server, no port forwarding):
 
 ```sh
 cargo run -- host --name eric          # prints a cw1… ticket
 cargo run -- join <ticket> --name ana  # on a friend's machine
 ```
 
-`--local` keeps everything on 127.0.0.1 for testing.
+In a room, type to chat, or:
+
+| command | |
+|---|---|
+| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready) |
+| `!skip` | skip the current track |
+| `!pause` / `!resume` | pause or resume for everyone |
+| `!queue` | show the queue |
+| `/quit` | leave |
+
+`--local` keeps everything on 127.0.0.1 for testing. `scripts/dev-room.sh [joiners] [--silent]`
+opens a host and joiners in tmux, each with its own cache.
 
 ## Development
 

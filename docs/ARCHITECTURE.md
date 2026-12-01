@@ -70,13 +70,18 @@ WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[i
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
 handshake, dedupe, spoofing, leaving, and rogue connections.
 
+End to end by hand: `scripts/dev-room.sh 2 --silent`, `!add` a track in one pane, and read
+each mpv's `time-pos` over its IPC socket (`/tmp/crabwave-mpv-<pid>-0.sock`). Peers on one
+machine stay within a few ms of each other; a late joiner within ~30 ms.
+
 ## Milestones
 
 1. ✅ **Local playback:** `crabwave play <url>`: yt-dlp download to cache, mpv IPC adapter
    driving `PlayerCmd`, plus an integration test against headless mpv.
 2. ✅ **Two peers, chat:** iroh room ticket, join, framed JSON messages, chat in a plain CLI.
-3. **Shared queue:** `!add <query>` resolves via yt-dlp, leader orders, everyone prefetches.
-4. **Synced playback:** run `Leader`/`Peer` tick loops for real; `scripts/dev-room.sh`
-   to spawn several local peers in tmux.
-5. **TUI:** ratatui panes for chat, queue and now playing; `!skip`, `!pause`, `!resume`.
+3. ✅ **Shared queue:** `!add <query>` resolves via yt-dlp, leader orders, everyone prefetches.
+4. ✅ **Synced playback:** `crabwave-cli`'s `room` module runs `Peer` against the link, mpv
+   and a download queue; `!skip`, `!pause`, `!resume`. `scripts/dev-room.sh` spawns
+   several local peers in tmux.
+5. **TUI:** ratatui panes for chat, queue and now playing.
 6. **Later:** host migration, vote skip, P2P file fallback, GUI (Tauri).
