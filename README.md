@@ -48,13 +48,27 @@ Controls: `p` pause/resume, `s <seconds>` seek, enter shows the position, `q` qu
 Open a room and listen together (no server, no port forwarding):
 
 ```sh
-cargo run -- host --name eric          # prints a cw1… ticket
+cargo run -- host --name eric          # prints a cw2… ticket
 cargo run -- join <ticket> --name ana  # on a friend's machine
 ```
 
+**The ticket stays the same** every time you host, so friends can keep it. It holds your
+room's address and a secret: anyone with it can join, so share it like a password.
+- `crabwave host --new-secret` makes a new ticket for the same room: old tickets stop working
+  (e.g. after kicking someone, or if the ticket leaked).
+- `crabwave host --new-ticket` starts over with a completely new identity.
+- The identity lives in `~/.config/crabwave` (`%LOCALAPPDATA%\crabwave` on Windows), readable
+  only by you. crabwave refuses to use the files if other users can read them, and tells
+  you how to fix it. Only one `crabwave host` can run with it at a time; for a second room
+  at the same time, use another config dir (`XDG_CONFIG_HOME=/tmp/room2 crabwave host`).
+- crabwave 0.2 and 0.1 can't be in the same room: everyone needs the same version (you get
+  a clear error, and 0.1 tickets are rejected).
+
 The room opens a full-screen UI: now playing with a progress bar, the queue (with your
 download state: `↓` downloading, `✓` ready, `↻` failed and retrying, `✗` failed), chat and
-room events, and who's in the room. Tracks download one at a time, the next one while the
+room events, and who's in the room: the host is marked `(host)`, and while a track is
+current a `✓` shows who has downloaded it (`·` not yet; "2/3 ready" while waiting). Tracks
+download one at a time, the next one while the
 current one plays, so skipping is usually instant. A failed download is retried three times
 (after 2, 5 and 15 s).
 Each connection shows **Direct** (peer to peer) or **Relay** (through an iroh relay, when
@@ -71,8 +85,12 @@ Type to chat, or:
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
 | `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
+| `/kick <name>` | host only: remove someone (they can rejoin with the ticket; `--new-secret` locks them out) |
 | `!help` | list the commands |
 | `/quit` or Ctrl-C | leave |
+
+A room holds up to 64 people. Chat is limited to bursts of 5 messages, then about one per
+second per person; the rest is dropped (you're told once).
 
 Up/Down recall what you typed, PgUp/PgDn scroll the chat. The ticket is also printed before
 the UI starts, so it's still in your terminal after you quit.

@@ -29,7 +29,7 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 |---|---|---|
 | `crabwave-core` | `Leader`, `Peer`, protocol, clock sync. Pure state machines: inputs → effects. | No |
 | `crabwave-cli` | Binary: wires core to adapters, runs the tick loop, TUI (see below). | Yes |
-| `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. `Link::connections()` reports each connection as direct/relayed with its RTT. | Yes |
+| `crabwave-net` | iroh transport: tickets, handshake, framing; runs the host's `Leader` task. `Link::connections()` reports each connection as direct/relayed with its RTT. Host identity files (`load_host_keys`). | Yes |
 | `crabwave-mpv` | Executes `PlayerCmd` over mpv JSON IPC, reports `time-pos`. | Yes |
 | `crabwave-fetch` | yt-dlp: resolve a query to a `TrackRef`, download to `~/.cache/crabwave`. | Yes |
 
@@ -99,6 +99,27 @@ up. While a track waits for a retry, later tracks keep downloading. A track that
 queue and is queued again gets fresh attempts. `Peer::download_status` feeds the queue pane:
 `·` queued, `↓` downloading, `✓` ready, `↻` retrying, `✗` failed.
 
+## Rooms, tickets and trust (`crabwave-net`)
+
+Details in `docs/PROTOCOL.md`; the shape of it:
+
+- **Ticket = address + secret.** The host's endpoint id (public half of `host.key`) says
+  where the room is; a 128-bit `room.secret` says who may enter. Both live in the config
+  dir and persist, so the ticket survives restarts; they rotate separately
+  (`--new-secret`, `--new-ticket`). Old internet tickets keep working after the host's relay
+  changes, via n0's pkarr/DNS address lookup.
+- **The host's network side is a `Room`:** the core `Leader` plus who is behind each
+  *connection* (keyed by connection id, never by name). It admits joiners after the secret
+  check, keeps one connection per device, and carries out the leader's effects. Unit-tested
+  without a network.
+- **Limits that keep one member from hurting the room:** 64 people (`MAX_PEERS`, so a full
+  roster fits in a frame), 16 unfinished handshakes, a per-peer chat token bucket in the
+  leader, and a 1024-message outbox per joiner (a joiner that falls that far behind is
+  dropped; the host's own screen never is). The host can `kick`; the leader emits
+  `Disconnect`, and the network flushes a notice before closing.
+- **Readiness** (who has the current track) is computed by the leader and broadcast; peers
+  only ever report their own `ready`.
+
 ## Known limits
 
 - **Output latency is set by hand** (`--offset`). mpv's own `ao` latency estimate could
@@ -118,12 +139,15 @@ queue and is queued again gets fresh attempts. `Peer::download_status` feeds the
 offset, latency, download time (and scripted failures), playback rate and audio output
 latency, all in one simulated time. Scenarios in `tests/room_sync.rs` cover skewed clocks,
 late join, drift, pause/resume, skip, track end, slow downloaders, output latency
-compensation, download retries and prefetching. They run in milliseconds.
+compensation, download retries and prefetching, readiness and the host flag, chat floods
+and kicks. They run in milliseconds.
 
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
 (`cargo test -- --ignored`). `crabwave-net/tests/room.rs` runs real rooms over localhost QUIC:
-handshake, dedupe, spoofing, leaving, rogue connections, and connection status (direct, with RTT).
+handshake, dedupe, spoofing, leaving, rogue connections, connection status (direct, with RTT),
+version mismatches, wrong/rotated secrets, full rooms, the handshake cap, a device
+reconnecting, and kicks. An ignored test checks address lookup over the real internet.
 
 End to end by hand: `scripts/dev-room.sh 2 --silent` (add `--plain` for greppable output; it
 prints the tmux session to attach to), `!add` a track in one pane, and read
@@ -141,4 +165,6 @@ machine stay within a few ms of each other; a late joiner within ~30 ms.
    several local peers in tmux.
 5. ✅ **TUI:** ratatui panes for now playing, queue (with download state), chat and room
    events, and people with Direct/Relay + RTT per connection. `--plain` keeps the line mode.
-6. **Later:** host migration, vote skip, P2P file fallback, GUI (Tauri).
+6. ✅ **Protocol 1 (0.2):** host marked in the roster, readiness broadcast, stable tickets
+   with a room secret, `/kick`, room and handshake limits, chat rate limit.
+7. **Later:** host migration, vote skip, P2P file fallback, GUI (Tauri).

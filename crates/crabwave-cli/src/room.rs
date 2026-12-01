@@ -11,8 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::peer::{DownloadStatus, Peer, PeerEffect, retry_delay};
-use crabwave_core::protocol::{Message, TrackId, TrackRef};
+use crabwave_core::protocol::{Message, PeerId, TrackId, TrackRef, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::Link;
@@ -163,6 +164,11 @@ async fn session(
                         app.show_ticket();
                         None
                     }
+                    Input::Kick(_) if !app.is_host => {
+                        app.error("* only the host can kick");
+                        None
+                    }
+                    Input::Kick(name) => Some(Message::Kick { peer: PeerId(name) }),
                     Input::Offset(None) => {
                         app.show_offset();
                         None
@@ -186,8 +192,17 @@ async fn session(
             }
             msg = link.rx.recv() => match msg {
                 None => bail!("disconnected from the room"),
-                Some(Message::Roster { peers }) => {
+                Some(Message::Roster { peers, host }) => {
+                    app.set_host(host);
                     app.set_roster(peers);
+                    vec![]
+                }
+                Some(Message::Notice { text }) => {
+                    app.error(format!("* {}", sanitize_display(&text, MAX_CHAT_LEN)));
+                    vec![]
+                }
+                Some(Message::Readiness { track, ready }) => {
+                    app.set_readiness(track, ready);
                     vec![]
                 }
                 Some(msg) => {

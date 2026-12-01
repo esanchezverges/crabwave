@@ -13,6 +13,8 @@ pub enum Input {
     Queue,
     /// Show the room ticket again.
     Ticket,
+    /// Host only: remove someone from the room.
+    Kick(String),
     /// Show (`None`) or set the output latency compensation, in ms.
     Offset(Option<i64>),
     Help,
@@ -29,6 +31,7 @@ commands:
   !pause / !resume             pause or resume for everyone
   !queue                       show the queue
   /ticket                      show the room ticket to share
+  /kick <name>                 (host) remove someone from the room
   /offset [ms]                 play ms ahead for slow audio (Bluetooth: ~150-250)
   /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
@@ -42,7 +45,11 @@ pub fn parse(line: &str) -> Input {
         "/quit" => return Input::Quit,
         "/ticket" => return Input::Ticket,
         "/help" => return Input::Help,
+        "/kick" => return Input::Invalid("usage: /kick <name>".into()),
         _ => {}
+    }
+    if let Some(name) = line.strip_prefix("/kick ") {
+        return Input::Kick(name.trim().to_owned());
     }
     let command = match (line.strip_prefix('!'), line.strip_prefix("/offset")) {
         (Some(command), _) => command,
@@ -115,6 +122,8 @@ mod tests {
         assert_eq!(parse("/quit"), Input::Quit);
         assert_eq!(parse("!quit"), Input::Quit);
         assert_eq!(parse("/ticket"), Input::Ticket);
+        assert_eq!(parse("/kick  ana-2 "), Input::Kick("ana-2".into()));
+        assert!(matches!(parse("/kick"), Input::Invalid(_)));
         assert_eq!(parse("!ticket"), Input::Ticket);
         assert_eq!(parse("/help"), Input::Help);
     }
