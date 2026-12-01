@@ -3,6 +3,25 @@
 Listen to a shared music queue with friends, peer to peer. Terminal app in Rust.
 Read `docs/ARCHITECTURE.md` and `docs/PROTOCOL.md` before changing behaviour.
 
+## Workflow (several agents work in parallel)
+
+- **Never work in the main folder `~/github/rust/crabwave`.** It stays on `main`, clean, for
+  the user to run and test. Don't edit files there, switch its branch, or leave changes in it.
+- **Each task gets its own git worktree and branch:** start sessions with `claude -w <task>`, or
+  `git worktree add ../crabwave-wt/<task> -b <task> origin/main` and work only inside that
+  folder. One branch per worktree; branch from an up-to-date `origin/main`.
+- **Never push to `main`. Every change goes through a PR** so CI (Ubuntu + Windows) runs first.
+  Merging is the user's call unless they ask you to merge.
+- Stacked PRs: retarget the next PR to `main` before merging the previous one with
+  `--delete-branch`. Deleting a base branch closes the PRs on top of it.
+- Shared state across worktrees: the git stash (never use a bare `git stash`/`pop`; commit
+  WIP instead), `~/.cache/crabwave`, and ports and IPC names (already unique per process).
+- Before finishing: rebase on `origin/main`, then `cargo fmt --all`, clippy and tests in your
+  worktree. The fmt hook follows `$CLAUDE_PROJECT_DIR`, which is the folder the session
+  started in. If you moved into a worktree mid-session, run `cargo fmt --all` yourself.
+- When done, remove your worktree (`git worktree remove ../crabwave-wt/<task>`). The branch
+  remains.
+
 ## Commands
 
 - `cargo test`: all tests (unit, simulated multi-peer rooms, headless mpv). Must pass before every commit.
