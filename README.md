@@ -9,15 +9,43 @@ a full-screen terminal UI. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Install
 
-1. Download the latest build for your system from
-   [Releases](https://github.com/esanchezverges/crabwave/releases):
-   - **Linux** (any distro): `crabwave-…-x86_64-unknown-linux-musl.tar.gz`
-   - **Windows**: `crabwave-…-x86_64-pc-windows-msvc.zip`
+Download from [Releases](https://github.com/esanchezverges/crabwave/releases). Optional:
+check that a download really came from this repo's CI (needs the GitHub CLI):
+`gh attestation verify <downloaded file> --repo esanchezverges/crabwave`.
 
-   Unpack it and put `crabwave` / `crabwave.exe` somewhere on your `PATH`.
+### Windows Pro, Enterprise or Education: in Windows Sandbox
 
-   Optional: check that the download really came from this repo's CI (needs the GitHub CLI):
-   `gh attestation verify <downloaded file> --repo esanchezverges/crabwave`.
+1. Download `crabwave-…-x86_64-pc-windows-msvc.zip` and unpack it. It includes mpv and yt-dlp.
+2. Turn on Windows Sandbox once: Start → "Turn Windows features on or off" → tick
+   **Windows Sandbox** → restart.
+3. Double-click `crabwave-sandbox.cmd`. A throwaway Windows opens with crabwave ready:
+   `crabwave join <ticket>` or `crabwave host`. Right-click pastes a ticket.
+
+**Isolated:** crabwave, mpv and yt-dlp run in the sandbox. They see the unpacked folder
+read-only, and nothing else of your files. Closing the window wipes everything.
+**Not isolated:** the network (crabwave needs it) and the clipboard (to paste tickets in and
+copy yours out). **Trade-offs:** nothing persists, so as a host your ticket is new every
+session, and songs are downloaded again each time.
+
+### Windows Home (or no sandbox): portable
+
+Same zip. Double-click `crabwave.cmd`: a console opens with crabwave and the bundled mpv
+and yt-dlp ready to use (or run `crabwave.cmd join <ticket>` from a terminal).
+
+**Not sandboxed:** crabwave runs as you, like any program. **Nothing is installed:** delete the
+folder to remove it. crabwave keeps your room identity and its download cache in
+`%LOCALAPPDATA%\crabwave`; delete that too to remove everything. Update the bundled yt-dlp
+with `yt-dlp -U` in that console when downloads start failing.
+
+### Linux
+
+Download `crabwave-…-x86_64-unknown-linux-musl.tar.gz` (any distro), unpack it, put
+`crabwave` on your `PATH`, and install mpv and yt-dlp (below). **Not sandboxed:** it runs
+as you. A Flatpak, which only gets the network and sound, is coming.
+
+### Plain binary (Linux, or Windows with your own mpv and yt-dlp)
+
+1. Put `crabwave` / `crabwave.exe` somewhere on your `PATH`.
 2. Install the two tools crabwave drives:
 
    | System | Command |
@@ -30,11 +58,12 @@ a full-screen terminal UI. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 3. Run `crabwave doctor`. It checks both tools and tells you what's missing.
    If a tool is installed but not on `PATH`, point to it with `CRABWAVE_MPV` / `CRABWAVE_YTDLP`.
 
-Windows: use Windows Terminal. SmartScreen may warn about an unsigned `.exe`
-(More info → Run anyway). Linux and Windows can be in the same room.
+Windows: SmartScreen may warn about the unsigned `.exe` or `.cmd` files (More info → Run
+anyway). Outside the sandbox, Windows Terminal shows the UI best. Linux and Windows can be in
+the same room.
 
-Keep yt-dlp updated (`winget upgrade yt-dlp.yt-dlp`, or your package manager): sites change
-often and old versions stop working.
+Keep yt-dlp updated (`winget upgrade yt-dlp.yt-dlp`, your package manager, or `yt-dlp -U` for
+the one in the Windows zip): sites change often and old versions stop working.
 
 ## Try it
 
@@ -128,7 +157,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-CI runs both on Linux and Windows for every PR. To publish a release, push a version tag:
+CI runs both on Linux and Windows for every PR. The Windows zip's bundled mpv and yt-dlp are
+pinned in `packaging/windows/versions.txt` (how to bump them is explained there). To publish a release, push a version tag:
 `git tag v0.1.0 && git push origin v0.1.0`. GitHub Actions builds the Linux and Windows
 binaries and attaches them to a new Release (tags with a dash, like `v0.2.0-rc1`, become
 pre-releases).
