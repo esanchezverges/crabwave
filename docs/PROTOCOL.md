@@ -20,7 +20,7 @@ what each side sees.
 | `resume` | | Re-anchor at `now + 500 ms`. |
 | `ready` | `track: TrackId` | This peer has the file. A track starts when all peers are ready, or after 15 s. Ignored unless the track is queued; the leader forgets it when the track leaves the queue or the peer leaves the room, so peers send it again if that track is queued again (or after rejoining). |
 | `ping` | `sent_at: LocalMs` | Clock sync request. |
-| `kick` | `peer: PeerId` | **Host only** (ignored from anyone else, and for the host itself): `peer` gets a `notice`, then its connection is closed and everyone gets a new `roster`. Kicked peers can rejoin with the ticket; rotate the secret (`crabwave host --new-secret`) to lock them out. |
+| `kick` | `peer: PeerId` | **Host only** (ignored from anyone else, and for the host itself): `peer` gets a `notice`, then its connection is closed and everyone gets a new `roster`. Kicked peers can rejoin with the ticket. To lock out a hostile ex-member, restart with `crabwave host --new-ticket` (a new secret *and* endpoint id): `--new-secret` keeps the endpoint id, so they could still occupy handshake slots. |
 | `hello` | `name`, `secret` | Handshake only: must be the first frame, and only then. `secret` is the room secret from the ticket (32 lowercase hex chars). |
 
 ## Leader → peer(s)
@@ -114,7 +114,9 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
     learns it was exposed (and can rotate). A damaged file is an error, never replaced
     silently.
   - `crabwave host --new-secret` replaces `room.secret` (old tickets stop working, the
-    address stays); `--new-ticket` replaces both.
+    address stays); `--new-ticket` replaces both. Against a hostile ex-member, use
+    `--new-ticket`: knowing the endpoint id is enough to hold handshake slots (each for
+    the QUIC handshake plus 3 s), even without the secret.
   - The printed ticket is identical across sessions while the host's home relay (the
     lowest-latency n0 relay) stays the same. If it changes, the new ticket differs but
     **old tickets keep working**: with `presets::N0` the host publishes its current relay
@@ -132,10 +134,12 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
   checks the secret first, then validates the name (trimmed, 1–32 chars, no control or
   invisible formatting characters), makes it unique (`ana`, `ana-2`, ...) and replies
   `welcome { you }`, followed by `queue`, `readiness` and `roster`. Anything else first, or
-  no `hello` within 10 s, closes the connection.
+  no `hello` within 3 s of the QUIC handshake (opening the stream included), closes the
+  connection.
 - **Handshake cap:** at most 16 connections may be between accept and `welcome` at once
   (`MAX_HANDSHAKES`); more are refused at the QUIC level and the joiner says `the host is
-  busy, try again in a few seconds`. Each slot is held for at most the 10 s handshake timeout.
+  busy, try again in a few seconds`. Each slot is held for at most the QUIC handshake (10 s)
+  plus 3 s for `hello`.
 - **One connection per device:** a new connection from an endpoint id that is already in the
   room replaces the old one (which gets a `notice` and is closed), so a reconnecting peer
   gets its name back and one device can't take more than one of the 64 seats.

@@ -55,8 +55,10 @@ cargo run -- join <ticket> --name ana  # on a friend's machine
 **The ticket stays the same** every time you host, so friends can keep it. It holds your
 room's address and a secret: anyone with it can join, so share it like a password.
 - `crabwave host --new-secret` makes a new ticket for the same room: old tickets stop working
-  (e.g. after kicking someone, or if the ticket leaked).
-- `crabwave host --new-ticket` starts over with a completely new identity.
+  (e.g. if the ticket leaked).
+- `crabwave host --new-ticket` starts over with a completely new identity. Use this one to
+  lock out someone hostile you kicked: with `--new-secret` they still know your room's
+  address, and can tie up its connection slots.
 - The identity lives in `~/.config/crabwave` (`%LOCALAPPDATA%\crabwave` on Windows), readable
   only by you. crabwave refuses to use the files if other users can read them, and tells
   you how to fix it. Only one `crabwave host` can run with it at a time; for a second room
@@ -85,7 +87,7 @@ Type to chat, or:
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
 | `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
-| `/kick <name>` | host only: remove someone (they can rejoin with the ticket; `--new-secret` locks them out) |
+| `/kick <name>` | host only: remove someone (they can rejoin with the ticket; restart with `--new-ticket` to lock them out) |
 | `!help` | list the commands |
 | `/quit` or Ctrl-C | leave |
 

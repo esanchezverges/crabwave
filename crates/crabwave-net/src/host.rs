@@ -25,13 +25,18 @@ use crate::{
     ALPN, Link, Network, REPLACED, ROOM_FULL, Ticket, VERSION_MISMATCH, WRONG_SECRET, bind,
 };
 
+/// For the QUIC (TLS) handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// After QUIC, for opening the stream and sending `hello`, together. Short: until then the
+/// connection holds a handshake slot without having shown the room secret.
+pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(50);
 /// Per-peer outgoing buffer. A peer this far behind is disconnected, not waited for.
 const PEER_BUFFER: usize = 1024;
 /// Connections between accept and the end of the handshake. More are refused at once, so
-/// half-open connections can't pile up (each lasts at most [`HANDSHAKE_TIMEOUT`]).
+/// half-open connections can't pile up (each lasts at most [`HANDSHAKE_TIMEOUT`] plus
+/// [`HELLO_TIMEOUT`]).
 pub(crate) const MAX_HANDSHAKES: usize = 16;
 /// How long a closing connection may take to deliver what was queued for it (a kick notice).
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -472,13 +477,16 @@ async fn serve_connection(
     s: &Serving,
     permit: OwnedSemaphorePermit,
 ) -> Result<()> {
-    let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
+    // One deadline for both steps, so a silent connection can't stretch it out.
+    let hello = async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let first = read_frame(&mut recv).await?;
+        anyhow::Ok((send, recv, first))
+    };
+    let (mut send, mut recv, first) = timeout(HELLO_TIMEOUT, hello)
         .await
         .context("handshake timeout")??;
-    let (wanted, secret) = match timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv))
-        .await
-        .context("handshake timeout")??
-    {
+    let (wanted, secret) = match first {
         Some(Message::Hello { name, secret }) => (name, secret),
         other => bail!("expected hello, got {other:?}"),
     };
