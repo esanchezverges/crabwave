@@ -383,12 +383,15 @@ impl Cache {
     }
 }
 
-/// What yt-dlp is given for a query: an allowed link as is, search terms as
+/// What yt-dlp is given for a query: an allowed link as [one track](link::single_track)
+/// (a YouTube link that also names a playlist becomes the plain video), search terms as
 /// `ytsearch1:<terms>` (so text that merely looks like a URL is searched, not fetched).
 pub fn search_target(query: &str) -> Result<String> {
     let query = query.trim();
     if link::is_allowed(query) {
-        return Ok(query.to_owned());
+        return link::single_track(query).with_context(|| {
+            "only single tracks can be queued, not playlists or channels".to_string()
+        });
     }
     if query.contains("://") || query.starts_with("www.") {
         bail!("only {} can be queued", link::ALLOWED_DESCRIPTION);
@@ -712,7 +715,18 @@ mod tests {
         assert_eq!(ok("AC/DC back in black"), "ytsearch1:AC/DC back in black");
         // Looks like a domain, but it's searched for, never fetched.
         assert_eq!(ok("example.com/a.mp3"), "ytsearch1:example.com/a.mp3");
-        assert_eq!(ok(" https://youtu.be/x "), "https://youtu.be/x");
+        assert_eq!(
+            ok(" https://youtu.be/jNQXAC9IVRw?list=PLx&si=abc "),
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        );
+        for url in [
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw&index=3",
+            "https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RDAMVMx",
+        ] {
+            assert_eq!(ok(url), "https://www.youtube.com/watch?v=jNQXAC9IVRw");
+        }
+        let err = search_target("https://www.youtube.com/playlist?list=PLx").unwrap_err();
+        assert!(err.to_string().contains("not playlists"), "{err}");
         for refused in [
             "https://example.com/a.mp3",
             "http://youtu.be/x",

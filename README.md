@@ -81,7 +81,7 @@ Type to chat, or:
 
 | command | |
 |---|---|
-| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. Up to 30 min, no live streams |
+| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. One track at a time: a video link from a playlist or radio plays just that video; playlist links are refused. Up to 30 min, no live streams |
 | `!skip` | skip the current track |
 | `!pause` / `!resume` | pause or resume for everyone |
 | `!queue` | list the queue in the chat |

@@ -104,6 +104,9 @@ Every peer downloads and plays what any member queues, so downloads are locked d
   queues it receives. A strict parser refuses anything ambiguous (userinfo, ports, IP
   literals, punycode, backslashes) rather than guessing like a URL library might. Search
   terms are passed as `ytsearch1:<terms>`, so text that looks like a URL is never fetched.
+  YouTube links are rebuilt as `https://www.youtube.com/watch?v=<id>` before resolving
+  (`link::single_track`), so a video shared from a playlist or radio (`&list=…`) resolves
+  without loading YouTube's playlist extractor; links without a single video are refused.
 - **yt-dlp:** `--ignore-config --no-exec`, run inside the cache dir (a `yt-dlp.conf` in the
   working directory could otherwise `--exec` anything). Only the extractors of those sites
   run (`--use-extractors youtube,youtube:search,soundcloud,bandcamp`, `fetch::EXTRACTORS`):

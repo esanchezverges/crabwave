@@ -43,6 +43,46 @@ pub fn is_allowed(url: &str) -> bool {
     host(url).is_some_and(host_allowed)
 }
 
+/// YouTube hosts whose links name a video in `?v=` (or `/shorts/<id>`, `/embed/<id>`).
+const YOUTUBE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+];
+
+/// What to resolve for an allowed link: one track. YouTube links become the plain video
+/// (`https://www.youtube.com/watch?v=<id>`), dropping a playlist (`list=`, `index=`, radio
+/// and share parameters) that yt-dlp would otherwise treat as the whole playlist. `None` if
+/// the link isn't allowed, or is a YouTube link without a single video (a playlist or
+/// channel). Other sites' links are returned as they are.
+pub fn single_track(url: &str) -> Option<String> {
+    let host = host(url)?;
+    if !host_allowed(host.clone()) {
+        return None;
+    }
+    let rest = &url["https://".len() + host.len()..];
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let id = if host == "youtu.be" {
+        path.strip_prefix('/')?.split('/').next()?
+    } else if YOUTUBE_HOSTS.contains(&host.as_str()) {
+        match path.trim_end_matches('/') {
+            "/watch" => query.split('&').find_map(|p| p.strip_prefix("v="))?,
+            p => ["/shorts/", "/embed/"]
+                .iter()
+                .find_map(|prefix| p.strip_prefix(prefix))?,
+        }
+    } else {
+        return Some(url.to_owned());
+    };
+    let is_video_id = id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    is_video_id.then(|| format!("https://www.youtube.com/watch?v={id}"))
+}
+
 /// The host of a strictly well-formed `https://` URL, lowercased; `None` if it is anything
 /// else.
 fn host(url: &str) -> Option<String> {
@@ -99,6 +139,40 @@ mod tests {
         ] {
             assert!(is_allowed(url), "{url}");
         }
+    }
+
+    #[test]
+    fn youtube_links_resolve_to_the_plain_video() {
+        let video = Some("https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string());
+        for url in [
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw&index=3",
+            "https://www.youtube.com/watch?list=PLx&v=jNQXAC9IVRw&start_radio=1&pp=abc",
+            "https://youtu.be/jNQXAC9IVRw?list=PLx&si=Xyz123",
+            "https://youtu.be/jNQXAC9IVRw?t=42",
+            "https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RDAMVMx",
+            "https://m.youtube.com/watch?v=jNQXAC9IVRw#t=1",
+            "https://www.youtube.com/shorts/jNQXAC9IVRw",
+            "https://YOUTUBE.com/watch?v=jNQXAC9IVRw",
+        ] {
+            assert_eq!(single_track(url), video, "{url}");
+        }
+        // Not one video: refused.
+        for url in [
+            "https://www.youtube.com/playlist?list=PLx",
+            "https://music.youtube.com/playlist?list=OLAKx",
+            "https://www.youtube.com/@channel",
+            "https://www.youtube.com/watch?list=PLx",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/watch?v=jNQXAC9IVR%77",
+            "https://youtu.be/",
+            "https://example.com/watch?v=jNQXAC9IVRw",
+        ] {
+            assert_eq!(single_track(url), None, "{url}");
+        }
+        // Other sites: unchanged.
+        let sc = "https://soundcloud.com/artist/track?in=artist/sets/x";
+        assert_eq!(single_track(sc).as_deref(), Some(sc));
     }
 
     #[test]

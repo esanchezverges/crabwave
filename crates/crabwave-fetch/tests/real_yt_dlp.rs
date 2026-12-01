@@ -23,6 +23,20 @@ async fn resolves_and_downloads_a_real_track() -> anyhow::Result<()> {
         "second call hits the cache"
     );
 
+    // Links that also name a playlist (radio, share links) resolve to the plain video.
+    for url in [
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw&index=3",
+        "https://youtu.be/jNQXAC9IVRw?list=RDjNQXAC9IVRw&si=abc",
+        "https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw",
+    ] {
+        assert_eq!(cache.resolve(url).await?.id, track.id, "{url}");
+    }
+    let err = cache
+        .resolve("https://www.youtube.com/playlist?list=PLbpi6ZahtOH6Ar_3GPy3workWXwwStAsS")
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not playlists"), "{err:#}");
+
     // Search terms resolve through a YouTube search.
     let found = cache.resolve("me at the zoo jawed").await?;
     assert!(found.id.0.starts_with("youtube:"), "{found:?}");
@@ -37,8 +51,9 @@ async fn resolves_and_downloads_a_real_track() -> anyhow::Result<()> {
     assert_eq!(cache.find(&poisoned.id), None);
 
     // Allowed host, but no allowed extractor for the page: never handed to the generic
-    // extractor (which would fetch whatever it redirects to).
-    for url in ["https://bandcamp.com/x", "https://www.youtube.com/about/"] {
+    // extractor (which would fetch whatever it redirects to). (YouTube pages that aren't
+    // a video are already refused before yt-dlp runs.)
+    for url in ["https://bandcamp.com/x", "https://soundcloud.com/"] {
         let err = cache.resolve(url).await.unwrap_err();
         let err = format!("{err:#}");
         assert!(
