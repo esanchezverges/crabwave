@@ -7,7 +7,8 @@ use std::str::FromStr;
 use anyhow::{Context, Error, Result, bail};
 use data_encoding::BASE64URL_NOPAD;
 use iroh::EndpointAddr;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::key::RoomSecret;
 
@@ -43,14 +44,19 @@ impl FromStr for Ticket {
         let json = BASE64URL_NOPAD
             .decode(body.as_bytes())
             .context("ticket is damaged (bad base64)")?;
+        // Typed: any other JSON shape is an error, never a panic.
+        #[derive(Deserialize)]
+        struct Body {
+            addr: EndpointAddr,
+            secret: String,
+        }
         let damaged = || "ticket is damaged (bad contents)";
-        let mut value: Value = serde_json::from_slice(&json).with_context(damaged)?;
-        let addr = serde_json::from_value(value["addr"].take()).with_context(damaged)?;
-        let secret = value["secret"]
-            .as_str()
-            .and_then(RoomSecret::from_hex)
-            .with_context(damaged)?;
-        Ok(Self { addr, secret })
+        let body: Body = serde_json::from_slice(&json).with_context(damaged)?;
+        let secret = RoomSecret::from_hex(&body.secret).with_context(damaged)?;
+        Ok(Self {
+            addr: body.addr,
+            secret,
+        })
     }
 }
 
@@ -77,6 +83,19 @@ mod tests {
                 .encode(&serde_json::to_vec(&json!({ "addr": endpoint.addr() })).unwrap())
         );
         assert!(no_secret.parse::<Ticket>().is_err());
+        // Any JSON that isn't the ticket object is an error, not a panic.
+        for body in [
+            "[]",
+            "1",
+            "\"x\"",
+            "null",
+            "{}",
+            "{\"addr\":[],\"secret\":1}",
+        ] {
+            let text = format!("cw2{}", BASE64URL_NOPAD.encode(body.as_bytes()));
+            let err = text.parse::<Ticket>().unwrap_err().to_string();
+            assert!(err.contains("damaged"), "{body}: {err}");
+        }
         let old = "cw1eyJpZCI6ImFiYyJ9"
             .parse::<Ticket>()
             .unwrap_err()

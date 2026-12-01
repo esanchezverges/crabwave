@@ -573,6 +573,7 @@ dependencies = [
  "crabwave-core",
  "data-encoding",
  "iroh",
+ "serde",
  "serde_json",
  "tokio",
 ]
