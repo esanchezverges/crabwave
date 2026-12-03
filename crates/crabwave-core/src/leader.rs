@@ -6,8 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::protocol::{
-    Anchor, HostMs, MAX_UPCOMING, Message, NowPlaying, PeerId, QueueItem, QueueState, TrackId,
-    sanitize_display,
+    Anchor, HostMs, MAX_TRACK_MS, MAX_UPCOMING, MIN_ROOM_MAX_TRACK_MS, Message, NowPlaying, PeerId,
+    QueueItem, QueueState, TrackId, format_length, sanitize_display,
 };
 
 /// Delay between "everyone is ready" and the first sample, so the start
@@ -34,6 +34,14 @@ pub const REQUESTS_THROTTLED: &str =
     "slow down: add/skip/pause/resume are limited to about one per second";
 /// Told to a peer the host removed, just before it is disconnected.
 pub const KICKED: &str = "the host removed you from the room";
+
+/// Told to a peer whose `add` is longer than the room allows.
+pub fn too_long(title: &str, max_ms: i64) -> String {
+    format!(
+        "{title:?} is too long for this room: tracks can be at most {} (the host can change it with /maxlength)",
+        format_length(max_ms)
+    )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LeaderEffect {
@@ -276,6 +284,14 @@ impl Leader {
                 let Some(track) = track.validated() else {
                     return vec![];
                 };
+                if !track.fits(self.state.max_track_ms) {
+                    return vec![LeaderEffect::Send {
+                        to: from.clone(),
+                        msg: Message::Notice {
+                            text: too_long(&track.title, self.state.max_track_ms),
+                        },
+                    }];
+                }
                 if self.state.upcoming.len() >= MAX_UPCOMING {
                     return vec![];
                 }
@@ -310,6 +326,13 @@ impl Leader {
                 ];
                 out.extend(self.remove_peer(&peer, now));
                 return out;
+            }
+            Message::MaxLength { ms } => {
+                if *from != self.host || !(MIN_ROOM_MAX_TRACK_MS..=MAX_TRACK_MS).contains(&ms) {
+                    return vec![];
+                }
+                // Tracks already queued stay: they passed the limit of their time.
+                std::mem::replace(&mut self.state.max_track_ms, ms) != ms
             }
             Message::Pause => self.pause(now),
             Message::Resume => self.resume(now),

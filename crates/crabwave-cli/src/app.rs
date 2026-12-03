@@ -6,7 +6,8 @@ use std::collections::{HashMap, VecDeque};
 
 use crabwave_core::leader::MAX_CHAT_LEN;
 use crabwave_core::protocol::{
-    MAX_TITLE_CHARS, PeerId, QueueItem, QueueState, TrackId, TrackRef, sanitize_display,
+    MAX_TITLE_CHARS, PeerId, QueueItem, QueueState, TrackId, TrackRef, format_length,
+    sanitize_display,
 };
 use crabwave_net::{ConnStatus, Remote};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -223,6 +224,18 @@ impl App {
 
     pub fn set_offset(&mut self, ms: i64) {
         self.offset_ms = ms;
+    }
+
+    /// `/maxlength` without a value.
+    pub fn show_max_length(&mut self) {
+        let mut line = format!(
+            "* tracks in this room can be at most {}",
+            format_length(self.queue.max_track_ms)
+        );
+        if self.is_host {
+            line.push_str(". /maxlength <length> to change it, like 3h or 90m");
+        }
+        self.info(line);
     }
 
     /// `/offset` without a value.
@@ -489,6 +502,13 @@ fn safe_line(text: &str) -> String {
 pub fn queue_changes(before: &QueueState, after: &QueueState) -> Vec<String> {
     let mut out = Vec::new();
 
+    if before.max_track_ms != after.max_track_ms {
+        out.push(format!(
+            "* tracks in this room can now be at most {}",
+            format_length(after.max_track_ms)
+        ));
+    }
+
     // Tracks only join at the end and leave from the front, so anything in `after` that
     // can't be matched against `before` is new.
     let mut old: Vec<&QueueItem> = queued(before).collect();
@@ -585,6 +605,7 @@ pub(crate) mod tests {
                 }),
             }),
             upcoming: upcoming.iter().map(|id| item(id)).collect(),
+            ..QueueState::default()
         }
     }
 

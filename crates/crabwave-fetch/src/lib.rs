@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use crabwave_core::link;
-use crabwave_core::protocol::{MAX_TRACK_MS, TrackId, TrackRef, sanitize_display};
+use crabwave_core::protocol::{MAX_TRACK_MS, TrackId, TrackRef, format_length, sanitize_display};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -24,18 +24,33 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// `ytsearch1:`. Never the generic extractor, which fetches any page a redirect points to.
 pub const EXTRACTORS: &str = "youtube,youtube:search,soundcloud,bandcamp";
 
-/// `--max-filesize`. A 30 min track is ~30 MB of opus. Not a hard cap: yt-dlp enforces it
-/// only when the server announces a size; the duration limit and [`Limits`] bound the rest.
-pub const MAX_FILE_SIZE: &str = "50M";
+/// `--max-filesize` in MB per minute of the track: opus audio is ~1 MB/min, other formats
+/// up to ~2. Never below [`MIN_FILE_SIZE_MB`]. Not a hard cap: yt-dlp enforces it only when
+/// the server announces a size; the duration filter and [`Limits`] bound the rest.
+pub const FILE_SIZE_MB_PER_MIN: i64 = 2;
+/// `--max-filesize` for short tracks.
+pub const MIN_FILE_SIZE_MB: i64 = 50;
 /// The cache is trimmed to this size after each download (oldest files first; queued
 /// tracks are kept). See [`Cache::evict`].
 pub const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// An attempt's `.dl-*` directory untouched for this long is left over from a crash: a
-/// running attempt can't be older than [`Limits::total`] (15 min). Age instead of "is its
-/// process alive" works the same on every OS, with several crabwaves sharing a cache, and
-/// when a pid has been reused.
-const STALE_ATTEMPT: Duration = Duration::from_secs(60 * 60);
+/// running attempt stops after its [total time](Limits::total_for) (at most 15 min plus a
+/// quarter of [`MAX_TRACK_MS`]: 3 h 15 min), and one still downloading touches its files
+/// at least every [`Limits::stall`]. Age instead of "is its process alive" works the same
+/// on every OS, with several crabwaves sharing a cache, and when a pid has been reused.
+const STALE_ATTEMPT: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// In the cache dir, locked (shared) by every crabwave using the cache: see
+/// [`Cache::start_session`]. Never a track's name (those are hex), never evicted.
+const SESSION_LOCK: &str = ".session.lock";
+
+/// This process is using the cache: while it lives, other crabwaves starting up leave
+/// the cache alone. See [`Cache::start_session`].
+#[derive(Debug)]
+pub struct CacheSession {
+    _lock: std::fs::File,
+}
 
 /// When a download is abandoned (yt-dlp killed, reported as a failure so the caller can
 /// retry): a stalled network or a stuck extractor would otherwise hold the download slot
@@ -45,8 +60,36 @@ pub struct Limits {
     /// No new bytes in the cache for this long. Counts from the start too, so it also
     /// covers yt-dlp hanging before the first byte (extracting, connecting).
     pub stall: Duration,
-    /// The whole download, however it progresses.
+    /// The whole download of a short track, however it progresses. Longer tracks get more:
+    /// see [`Limits::total_for`].
     pub total: Duration,
+}
+
+impl Limits {
+    /// How long a download of `track` may take in all: [`Limits::total`], plus a quarter
+    /// of the track's length (a 3 h mix gets 60 min).
+    pub fn total_for(&self, track: &TrackRef) -> Duration {
+        let ms = track.duration_ms.unwrap_or(0).clamp(0, MAX_TRACK_MS) as u64;
+        self.total + Duration::from_millis(ms / 4)
+    }
+}
+
+/// `--max-filesize` for `track` ([`FILE_SIZE_MB_PER_MIN`]).
+fn max_file_size(track: &TrackRef) -> String {
+    let minutes =
+        (track.duration_ms.unwrap_or(0).clamp(0, MAX_TRACK_MS) as u64).div_ceil(60_000) as i64;
+    format!(
+        "{}M",
+        (minutes * FILE_SIZE_MB_PER_MIN).max(MIN_FILE_SIZE_MB)
+    )
+}
+
+/// `--match-filter` for `track`: not live, and as long as it claims to be (with some slack
+/// for sites that round), so a track can't claim 3 min and download for hours.
+fn match_filter(track: &TrackRef) -> String {
+    let secs = track.duration_ms.unwrap_or(0).clamp(0, MAX_TRACK_MS) / 1000;
+    let max = (secs + (secs / 10).max(60)).min(MAX_TRACK_MS / 1000);
+    format!("!is_live & duration <= {max}")
 }
 
 impl Default for Limits {
@@ -170,9 +213,9 @@ impl Cache {
         // The leader checked this already; a peer doesn't have to trust the host.
         if !track.is_acceptable() {
             bail!(
-                "refused: not a track a room accepts (only {}, at most {} min)",
+                "refused: not a track a room accepts (only {}, at most {})",
                 link::ALLOWED_DESCRIPTION,
-                MAX_TRACK_MS / 60_000
+                format_length(MAX_TRACK_MS)
             );
         }
         if let Some(path) = self.find(&track.id) {
@@ -194,10 +237,10 @@ impl Cache {
                 "--quiet",
                 "--no-warnings",
                 "--max-filesize",
-                MAX_FILE_SIZE,
-                "--match-filter",
             ])
-            .arg(format!("!is_live & duration <= {}", MAX_TRACK_MS / 1000))
+            .arg(max_file_size(track))
+            .arg("--match-filter")
+            .arg(match_filter(track))
             // What was actually downloaded, checked against the track's id below.
             .args([
                 "--no-simulate",
@@ -219,7 +262,7 @@ impl Cache {
         let stdout = drain(child.stdout.take().context("yt-dlp stdout")?);
         let stderr = drain(child.stderr.take().context("yt-dlp stderr")?);
 
-        let Limits { stall, total } = self.limits;
+        let (stall, total) = (self.limits.stall, self.limits.total_for(track));
         let started = Instant::now();
         let mut progress = (attempt.bytes(), started);
         let mut poll = tokio::time::interval((stall / 4).min(Duration::from_secs(1)));
@@ -288,8 +331,9 @@ impl Cache {
 
     /// Turns a URL or search terms into a [`TrackRef`]. Links must be
     /// [allowed](crabwave_core::link); anything else is searched for on YouTube (first
-    /// result). The result must be a track a room accepts (not live, not too long).
-    pub async fn resolve(&self, query: &str) -> Result<TrackRef> {
+    /// result). The result must be a track a room accepts: not live, and at most `max_ms`
+    /// long (the room's limit, `QueueState::max_track_ms`).
+    pub async fn resolve(&self, query: &str, max_ms: i64) -> Result<TrackRef> {
         let target = search_target(query)?;
         let out = self
             .yt_dlp()
@@ -314,10 +358,11 @@ impl Cache {
         let track = parse_info(first)?;
         match track.duration_ms {
             None => bail!("live streams can't be queued"),
-            Some(d) if d > MAX_TRACK_MS => {
+            Some(d) if d > max_ms.min(MAX_TRACK_MS) => {
                 bail!(
-                    "too long: tracks can be at most {} min",
-                    MAX_TRACK_MS / 60_000
+                    "too long ({}): this room takes tracks of at most {}",
+                    format_length(d),
+                    format_length(max_ms.min(MAX_TRACK_MS))
                 )
             }
             _ if !track.is_acceptable() => bail!(
@@ -346,6 +391,41 @@ impl Cache {
         command
     }
 
+    /// Marks the cache as in use until the returned [`CacheSession`] is dropped. If no other
+    /// crabwave is using it, every track in it is deleted first, so a new session starts
+    /// with no songs from past ones: returns the bytes freed, or `None` when another
+    /// crabwave is running (its tracks may be playing, so nothing is deleted).
+    pub fn start_session(&self) -> Result<(CacheSession, Option<u64>)> {
+        let path = self.dir.join(SESSION_LOCK);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let freed = match lock.try_lock() {
+            Ok(()) => {
+                let freed = self.clear(&[]);
+                lock.unlock().context("unlocking the cache")?;
+                Some(freed)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("cannot lock {}", path.display()));
+            }
+        };
+        // Shared: any number of running crabwaves, but no fresh start meanwhile. Waits
+        // only while another one is clearing the cache.
+        lock.lock_shared().context("locking the cache")?;
+        Ok((CacheSession { _lock: lock }, freed))
+    }
+
+    /// Deletes every track except those of `keep` (the queued ones) and running downloads.
+    /// Returns the bytes freed.
+    pub fn clear(&self, keep: &[TrackId]) -> u64 {
+        self.evict(0, keep)
+    }
+
     /// Deletes the least recently used files until the cache holds at most `max_bytes`,
     /// never those of `keep` (the queued tracks). Running downloads count towards the size
     /// but are left alone; stale attempt directories are deleted. Files in use may fail to
@@ -357,6 +437,7 @@ impl Cache {
         };
         let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
             .flatten()
+            .filter(|e| e.file_name() != SESSION_LOCK)
             .filter_map(|e| {
                 let meta = e.metadata().ok().filter(|m| m.is_file())?;
                 Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -802,6 +883,54 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_new_session_starts_empty_unless_another_crabwave_uses_the_cache() {
+        let dir = std::env::temp_dir().join(format!("crabwave-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::new(&dir).unwrap();
+        let id = |s: &str| TrackId(s.into());
+        let put = |name: &str| {
+            std::fs::write(dir.join(format!("{}.webm", stem(&id(name)))), [0u8; 100]).unwrap()
+        };
+        put("past");
+        put("older");
+
+        // Nobody else uses the cache: tracks from past sessions go.
+        let (first, freed) = cache.start_session().unwrap();
+        assert_eq!(freed, Some(200));
+        assert!(cache.find(&id("past")).is_none());
+
+        // A second crabwave while the first runs leaves its tracks alone.
+        put("playing");
+        let (second, freed) = cache.start_session().unwrap();
+        assert_eq!(freed, None);
+        assert!(cache.find(&id("playing")).is_some());
+
+        // `/clear-cache`: everything but the queue, and the lock survives it.
+        put("queued");
+        assert_eq!(cache.clear(&[id("queued")]), 100);
+        assert!(cache.find(&id("queued")).is_some());
+        assert!(cache.find(&id("playing")).is_none());
+        assert!(dir.join(SESSION_LOCK).is_file());
+
+        // Once both have quit, the next launch starts fresh again.
+        drop((first, second));
+        // Other tests spawn processes: a child between fork and exec briefly holds a copy
+        // of every open file, our lock too. So the lock may take a moment to be free.
+        let mut tries = 0;
+        let freed = loop {
+            let (third, freed) = cache.start_session().unwrap();
+            tries += 1;
+            if freed.is_some() || tries == 100 {
+                break freed;
+            }
+            drop(third);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(freed, Some(100), "still locked after {tries} tries");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A cache in a fresh temp dir whose yt-dlp is the shell script `body` (Unix only).
     #[cfg(unix)]
     fn fake_cache(name: &str, body: &str, limits: Limits) -> (Cache, PathBuf) {
@@ -1012,6 +1141,26 @@ wait"#;
         std::fs::remove_dir_all(dir2).unwrap();
     }
 
+    #[test]
+    fn download_limits_grow_with_the_track() {
+        let track = |minutes: i64| TrackRef {
+            id: TrackId("youtube:abc".into()),
+            url: "https://www.youtube.com/watch?v=abc".into(),
+            title: "mix".into(),
+            duration_ms: Some(minutes * 60_000),
+        };
+        assert_eq!(max_file_size(&track(3)), "50M");
+        assert_eq!(max_file_size(&track(180)), "360M");
+        assert_eq!(max_file_size(&track(10_000)), "1440M"); // capped at 12 h
+        assert_eq!(match_filter(&track(3)), "!is_live & duration <= 240");
+        assert_eq!(match_filter(&track(180)), "!is_live & duration <= 11880");
+        assert_eq!(match_filter(&track(720)), "!is_live & duration <= 43200");
+        let limits = Limits::default();
+        assert_eq!(limits.total_for(&track(0)), Duration::from_secs(15 * 60));
+        assert_eq!(limits.total_for(&track(180)), Duration::from_secs(60 * 60));
+        assert!(limits.total_for(&track(100_000)) < STALE_ATTEMPT);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unacceptable_tracks_are_refused_without_running_yt_dlp() {
@@ -1042,7 +1191,7 @@ wait"#;
         // A planted config where yt-dlp runs: the real one would load it (`--exec` ...).
         std::fs::write(cache.dir().join("yt-dlp.conf"), "--exec 'touch pwned'\n").unwrap();
         cache.download(&song()).await.unwrap();
-        let _ = cache.resolve("anything").await; // the fake prints no JSON
+        let _ = cache.resolve("anything", MAX_TRACK_MS).await; // the fake prints no JSON
         assert!(!dir.join("pwned").exists(), "a config file was loaded");
         let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         let cwd = cache.dir().canonicalize().unwrap();

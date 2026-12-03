@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use crabwave_core::player::PlayerCmd;
-use crabwave_core::protocol::{MAX_TITLE_CHARS, PeerId, sanitize_display};
+use crabwave_core::protocol::{MAX_TITLE_CHARS, MAX_TRACK_MS, PeerId, sanitize_display};
 use crabwave_fetch::Cache;
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::{Network, Ticket};
@@ -47,6 +47,10 @@ enum Command {
         /// Make a new room secret only: old tickets stop working, the address stays.
         #[arg(long, conflicts_with = "new_ticket")]
         new_secret: bool,
+        /// The longest track the room takes (1m to 12h), like 3h, 90m or 1h30m
+        /// [default: 3h]. Change it live with /maxlength.
+        #[arg(long, value_name = "LENGTH", value_parser = parse_length)]
+        max_length: Option<i64>,
         #[command(flatten)]
         room: RoomArgs,
     },
@@ -81,6 +85,10 @@ fn parse_offset(text: &str) -> Result<i64, String> {
     input::parse_offset(text)
 }
 
+fn parse_length(text: &str) -> Result<i64, String> {
+    input::parse_length(text)
+}
+
 impl RoomArgs {
     fn name(&self) -> String {
         self.name
@@ -111,6 +119,7 @@ async fn main() -> Result<()> {
         Command::Host {
             new_ticket,
             new_secret,
+            max_length,
             room,
         } => {
             let rotate = match (new_ticket, new_secret) {
@@ -130,6 +139,7 @@ async fn main() -> Result<()> {
                 is_host: true,
                 plain: room.plain(),
                 offset_ms: room.offset,
+                max_length_ms: max_length,
             };
             let result = room::run(&mut link, options).await;
             handle.shutdown().await;
@@ -143,6 +153,7 @@ async fn main() -> Result<()> {
                 is_host: false,
                 plain: room.plain(),
                 offset_ms: room.offset,
+                max_length_ms: None,
             };
             let result = room::run(&mut link, options).await;
             link.leave().await;
@@ -159,9 +170,10 @@ fn show(peer: &PeerId) -> String {
 
 async fn play(query: &str) -> Result<()> {
     let cache = Cache::new(Cache::default_dir())?;
+    let (_session, _) = cache.start_session()?;
 
     eprintln!("resolving {query:?}…");
-    let track = cache.resolve(query).await?;
+    let track = cache.resolve(query, MAX_TRACK_MS).await?;
     let length = track
         .duration_ms
         .map(clock)

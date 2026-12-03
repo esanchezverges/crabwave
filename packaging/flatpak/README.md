@@ -5,6 +5,14 @@ yt-dlp. The app gets the network and PulseAudio (PipeWire's pulse socket) and no
 no home directory, no other files, no devices, no session bus. Its config (room identity)
 and download cache live in `~/.var/app/io.github.esanchezverges.Crabwave/`.
 
+## Install or update from a release
+
+`crabwave-update` (in this folder) installs the newest release's bundle for your user,
+after checking its SHA-256, and adds a `crabwave` command in `~/.local/bin`. Copy it to
+`~/.local/bin` and run it again to update; `--stable` skips release candidates, `--force`
+reinstalls. It remembers the installed tag in `~/.local/state/crabwave-update/`, since an
+rc's Flatpak version is that of its final release.
+
 ## Build and install locally
 
 No sudo needed; everything goes to your user installation.

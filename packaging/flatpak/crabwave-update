@@ -1,0 +1,92 @@
+#!/bin/sh
+# Installs or updates the crabwave Flatpak to the newest GitHub release.
+#
+#   crabwave-update           newest release, release candidates included
+#   crabwave-update --stable  newest final release only
+#   crabwave-update --force   reinstall even if already up to date
+#
+# Needs curl, sha256sum and flatpak. Installs for your user only (no sudo). Your room
+# identity and settings in ~/.var/app/io.github.esanchezverges.Crabwave are kept.
+set -eu
+
+repo=esanchezverges/crabwave
+app=io.github.esanchezverges.Crabwave
+api=https://api.github.com/repos/$repo/releases
+state=${XDG_STATE_HOME:-$HOME/.local/state}/crabwave-update
+stable=no
+force=no
+for arg in "$@"; do
+    case $arg in
+        --stable) stable=yes ;;
+        --force) force=yes ;;
+        -h | --help)
+            sed -n '2,9s/^# \{0,1\}//p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $arg (try --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+for tool in curl sha256sum flatpak; do
+    command -v "$tool" >/dev/null || {
+        echo "crabwave-update needs $tool" >&2
+        exit 1
+    }
+done
+
+# 1. Which release? GitHub lists releases newest first; /latest is the newest final one.
+if [ "$stable" = yes ]; then
+    json=$(curl -fsSL "$api/latest")
+else
+    json=$(curl -fsSL "$api?per_page=1")
+fi
+tag=$(printf '%s\n' "$json" | grep -o '"tag_name": *"[^"]*"' | head -n 1 | cut -d '"' -f 4)
+if [ -z "$tag" ]; then
+    echo "could not find a crabwave release on GitHub" >&2
+    exit 1
+fi
+url=$(printf '%s\n' "$json" | grep -o "https://[^\"]*/crabwave-$tag-x86_64\\.flatpak" | head -n 1)
+if [ -z "$url" ]; then
+    echo "release $tag has no Flatpak" >&2
+    exit 1
+fi
+
+# 2. Already installed? flatpak only knows the version number (an rc has its final's),
+# so remember the tag we installed.
+installed=$(cat "$state/installed-tag" 2>/dev/null || true)
+if [ "$force" = no ] && [ "$installed" = "$tag" ] && flatpak info --user "$app" >/dev/null 2>&1; then
+    echo "crabwave $tag is already installed (--force to reinstall)"
+    exit 0
+fi
+
+# 3. Download into a temporary folder that is removed however the script ends.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+file=crabwave-$tag-x86_64.flatpak
+echo "downloading crabwave $tag…"
+curl -fL --progress-bar -o "$tmp/$file" "$url"
+curl -fsSL -o "$tmp/$file.sha256" "$url.sha256"
+
+# 4. Check it arrived intact: the release publishes the file's SHA-256.
+(cd "$tmp" && sha256sum -c --quiet "$file.sha256") || {
+    echo "the download is damaged (checksum mismatch); nothing was installed" >&2
+    exit 1
+}
+
+# 5. Install, replacing the old version. Its data in ~/.var/app stays.
+flatpak install --user --noninteractive --reinstall "$tmp/$file"
+mkdir -p "$state"
+printf '%s\n' "$tag" >"$state/installed-tag"
+
+# 6. A short `crabwave` command, if nothing else has that name yet.
+launcher=$HOME/.local/share/flatpak/exports/bin/$app
+link=$HOME/.local/bin/crabwave
+if [ ! -e "$link" ] && [ ! -L "$link" ] && ! command -v crabwave >/dev/null; then
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$launcher" "$link"
+    echo "added the command crabwave ($link)"
+fi
+echo "crabwave $tag installed. run: crabwave doctor"

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### New
+- **Longer tracks, set per room:** rooms take tracks of up to **3 hours** (was 30 min).
+  The host picks another limit with `crabwave host --max-length 90m` (1m to 12h) or
+  `/maxlength 5h` while the room runs; everyone sees it in the Queue pane's title, and a
+  track that's too long is refused with the limit. Members never download tracks over 12
+  hours, whatever the host sets. Download size and time limits now grow with the track.
+  Members on 0.2.0 or 0.2.1-rc2 still refuse tracks over 30 min: everyone should update.
+- **Fresh cache each launch:** crabwave starts by deleting tracks from past sessions (not
+  while another crabwave is running). **`/clear-cache`** deletes your downloaded tracks
+  except the queued ones.
+- **`crabwave-update`** (`packaging/flatpak/crabwave-update`): installs or updates the
+  Flatpak from the newest release in one command, checking its SHA-256.
+
 ### Packaging
 - **The Windows zip includes mpv and yt-dlp** (pinned versions, checked by SHA-256 when the
   release is built; licenses in `THIRD-PARTY.md`), plus a Vulkan loader mpv needs on PCs without one.

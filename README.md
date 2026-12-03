@@ -39,7 +39,20 @@ with `yt-dlp -U` in that console when downloads start failing.
 
 ### Linux: Flatpak
 
-Download `crabwave-…-x86_64.flatpak`. It includes mpv and yt-dlp. Then:
+The simplest way: save [`packaging/flatpak/crabwave-update`](packaging/flatpak/crabwave-update)
+as `~/.local/bin/crabwave-update`, make it executable, and run it. It downloads the newest
+release's Flatpak, checks its SHA-256, installs it for your user, and adds a `crabwave`
+command. Run it again to update (`--stable` skips release candidates):
+
+```sh
+curl -fsSL -o ~/.local/bin/crabwave-update \
+  https://raw.githubusercontent.com/esanchezverges/crabwave/main/packaging/flatpak/crabwave-update
+chmod +x ~/.local/bin/crabwave-update
+crabwave-update
+crabwave join <ticket>
+```
+
+Or by hand: download `crabwave-…-x86_64.flatpak` (it includes mpv and yt-dlp), then
 
 ```sh
 flatpak install --user crabwave-…-x86_64.flatpak   # pulls the Freedesktop runtime from Flathub
@@ -49,9 +62,8 @@ flatpak run io.github.esanchezverges.Crabwave join <ticket>
 **Isolated:** crabwave sees none of your files, devices or desktop session; it only gets the
 network and sound. Its room identity and cache live in
 `~/.var/app/io.github.esanchezverges.Crabwave/`, so your ticket stays the same.
-**Updates:** yt-dlp can't update itself inside the Flatpak; install the next release's
-bundle when downloads start failing.
-`alias crabwave='flatpak run io.github.esanchezverges.Crabwave'` saves typing.
+**Updates:** yt-dlp can't update itself inside the Flatpak; run `crabwave-update` (or install
+the next release's bundle) when downloads start failing.
 
 ### Linux: plain binary
 
@@ -110,6 +122,11 @@ room's address and a secret: anyone with it can join, so share it like a passwor
   at the same time, use another config dir (`XDG_CONFIG_HOME=/tmp/room2 crabwave host`).
 - crabwave 0.2 and 0.1 can't be in the same room: everyone needs the same version (you get
   a clear error, and 0.1 tickets are rejected).
+- **Track length:** a room takes tracks of up to 3 hours. `crabwave host --max-length 90m`
+  (1m to 12h, like `3h`, `90m` or `1h30m`) sets another limit, and `/maxlength <length>`
+  changes it while the room runs; it shows in the Queue pane's title. Tracks already queued
+  stay. Whatever the host sets, every member refuses tracks over 12 hours. Members on
+  crabwave 0.2.0 or 0.2.1-rc2 still refuse anything over 30 min, so everyone should update.
 
 The room opens a full-screen UI: now playing with a progress bar, the queue (with your
 download state: `↓` downloading, `✓` ready, `↻` failed and retrying, `✗` failed), chat and
@@ -126,12 +143,14 @@ Type to chat, or:
 
 | command | |
 |---|---|
-| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. One track at a time: a video link from a playlist or radio plays just that video; playlist links are refused. Up to 30 min, no live streams |
+| `!add <url or search terms>` | queue a track (everyone downloads it, it starts when all are ready). Links: YouTube, SoundCloud or Bandcamp (`https`); anything else is a YouTube search. One track at a time: a video link from a playlist or radio plays just that video; playlist links are refused. Up to the room's limit (3 h unless the host changes it), no live streams |
 | `!skip` | skip the current track |
 | `!pause` / `!resume` | pause or resume for everyone |
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
 | `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
+| `/maxlength [length]` | show the longest track the room takes; the host can set it (`3h`, `90m`, `1h30m`; 1m to 12h) |
+| `/clear-cache` | delete your downloaded tracks, except the ones in the queue |
 | `/kick <name>` | host only: remove someone (they can rejoin with the ticket; restart with `--new-ticket` to lock them out) |
 | `!help` | list the commands |
 | `/quit` or Ctrl-C | leave |
@@ -164,7 +183,9 @@ one; it prints the name), each with its own cache.
   YouTube, SoundCloud and Bandcamp, because every peer downloads what anyone queues. Type
   search terms instead to find it on YouTube.
 - **Disk use:** downloads are cached (`~/.cache/crabwave`, `%LOCALAPPDATA%\crabwave` on
-  Windows) and trimmed to 2 GiB, oldest first. Delete the folder any time.
+  Windows) and trimmed to 2 GiB, oldest first. Each launch starts with an empty cache (unless
+  another crabwave is running, whose tracks it keeps), and `/clear-cache` deletes everything
+  but the queue's tracks. Delete the folder any time.
 
 ## Development
 
