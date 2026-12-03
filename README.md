@@ -174,7 +174,10 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 CI runs both on Linux and Windows for every PR. The Windows zip's bundled mpv and yt-dlp are
-pinned in `packaging/windows/versions.txt` (how to bump them is explained there). To publish a release, push a version tag:
-`git tag v0.1.0 && git push origin v0.1.0`. GitHub Actions builds the Linux and Windows
+pinned in `packaging/windows/versions.txt` (how to bump them is explained there). To publish a release, first set the version in a PR:
+`version` in `Cargo.toml` (`0.2.1-rc.3` for tag `v0.2.1-rc3`, so `crabwave -V` matches) and a
+`<release>` at the top of `packaging/flatpak/io.github.esanchezverges.Crabwave.metainfo.xml`
+(`0.2.1~rc3` with `type="development"` for an rc; the Flatpak's version comes from it). Once
+merged, push the tag: `git tag v0.2.1-rc3 origin/main && git push origin v0.2.1-rc3`. GitHub Actions builds the Linux and Windows
 binaries and attaches them to a new Release (tags with a dash, like `v0.2.0-rc1`, become
 pre-releases).

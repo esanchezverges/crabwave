@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "crabwave-cli"
-version = "0.2.0"
+version = "0.2.1-rc.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "crabwave-core"
-version = "0.2.0"
+version = "0.2.1-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "crabwave-fetch"
-version = "0.2.0"
+version = "0.2.1-rc.3"
 dependencies = [
  "anyhow",
  "crabwave-core",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "crabwave-mpv"
-version = "0.2.0"
+version = "0.2.1-rc.3"
 dependencies = [
  "anyhow",
  "crabwave-core",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "crabwave-net"
-version = "0.2.0"
+version = "0.2.1-rc.3"
 dependencies = [
  "anyhow",
  "crabwave-core",
