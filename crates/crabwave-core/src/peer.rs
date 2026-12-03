@@ -4,7 +4,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::player::PlayerCmd;
-use crate::protocol::{LocalMs, MAX_UPCOMING, Message, PeerId, QueueState, TrackId, TrackRef};
+use crate::protocol::{
+    LocalMs, MAX_TRACK_MS, MAX_UPCOMING, MIN_ROOM_MAX_TRACK_MS, Message, PeerId, QueueState,
+    TrackId, TrackRef,
+};
 use crate::sync::{ClockSync, Expected};
 
 /// While playing, re-seek when the player is further off than this.
@@ -359,10 +362,12 @@ impl Peer {
 }
 
 /// What a leader can send: at most [`MAX_UPCOMING`] upcoming tracks, every one
-/// [acceptable](TrackRef::is_acceptable) (an allowed link, a bounded duration), and a
-/// non-negative position.
+/// [acceptable](TrackRef::is_acceptable) (an allowed link, a duration up to the
+/// [`MAX_TRACK_MS`] ceiling, whatever the room's limit says), a room limit a host can set,
+/// and a non-negative position.
 fn is_sane(queue: &QueueState) -> bool {
     queue.upcoming.len() <= MAX_UPCOMING
+        && (MIN_ROOM_MAX_TRACK_MS..=MAX_TRACK_MS).contains(&queue.max_track_ms)
         && queued_tracks(queue).all(TrackRef::is_acceptable)
         && queue
             .now_playing
@@ -416,6 +421,7 @@ mod tests {
                 anchor: None,
             }),
             upcoming: upcoming.iter().map(|id| item(id)).collect(),
+            ..QueueState::default()
         }
     }
 
@@ -436,8 +442,20 @@ mod tests {
             position_ms: -1,
             paused: false,
         });
+        let mut over_the_ceiling = queue(1, "a", &[]);
+        over_the_ceiling.upcoming.push(item("b"));
+        over_the_ceiling.upcoming[0].track.duration_ms = Some(MAX_TRACK_MS + 1);
+        let mut bad_limit = queue(1, "a", &[]);
+        bad_limit.max_track_ms = MAX_TRACK_MS + 1;
         let warning = [PeerEffect::Warning(INVALID_QUEUE_WARNING)];
-        for bad in [bad_link, live, too_long, negative] {
+        for bad in [
+            bad_link,
+            live,
+            too_long,
+            negative,
+            over_the_ceiling,
+            bad_limit,
+        ] {
             let mut peer = Peer::new(0);
             assert_eq!(peer.handle(Message::Queue(bad), 0), warning);
             assert_eq!(peer.queue(), &QueueState::default());
@@ -552,6 +570,7 @@ mod tests {
                 anchor: None,
             }),
             upcoming: vec![item("b"), item("c")],
+            ..QueueState::default()
         };
         assert_eq!(downloads(&peer.handle(Message::Queue(queue), 0)), ["a"]);
         assert_eq!(peer.download_status(&id("a")), DownloadStatus::Downloading);

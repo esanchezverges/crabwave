@@ -40,6 +40,8 @@ pub struct Options {
     pub plain: bool,
     /// Output latency compensation to start with (`--offset`).
     pub offset_ms: i64,
+    /// Host only: the room's track length limit (`--max-length`), if not the default.
+    pub max_length_ms: Option<i64>,
 }
 
 /// Background work finishing.
@@ -66,6 +68,8 @@ enum UserEvent {
 
 pub async fn run(link: &mut Link, options: Options) -> Result<()> {
     let cache = Cache::new(Cache::default_dir())?;
+    // Before mpv: a child process mustn't be holding a copy of the lock while we check it.
+    let (_session, cleared) = cache.start_session()?;
     let (mpv, mut mpv_events) = Mpv::spawn(&[]).await?;
     let result = async {
         // Entered only once mpv runs, so startup errors print normally. Dropping `screen`
@@ -76,9 +80,23 @@ pub async fn run(link: &mut Link, options: Options) -> Result<()> {
             "* you are {}. type to chat, !help for commands, /quit to leave.",
             show(&link.me)
         ));
+        match cleared {
+            Some(0) => {}
+            Some(bytes) => app.info(format!(
+                "* deleted {} of tracks from past sessions",
+                megabytes(bytes)
+            )),
+            None => app.info("* another crabwave is running: kept the downloaded tracks"),
+        }
         if options.offset_ms != 0 {
             app.set_offset(options.offset_ms);
             app.show_offset();
+        }
+        if let Some(ms) = options.max_length_ms {
+            link.tx
+                .send(Message::MaxLength { ms })
+                .await
+                .context("disconnected from the room")?;
         }
         session(
             link,
@@ -148,8 +166,9 @@ async fn session(
                         } else {
                             app.info(format!("* searching for {query:?}…"));
                             let (cache, done) = (cache.clone(), done_tx.clone());
+                            let max_ms = peer.queue().max_track_ms;
                             tokio::spawn(async move {
-                                let result = cache.resolve(&query).await;
+                                let result = cache.resolve(&query, max_ms).await;
                                 let _ = done.send(Done::Resolved { query, result });
                             });
                         }
@@ -166,11 +185,29 @@ async fn session(
                         app.show_ticket();
                         None
                     }
+                    Input::ClearCache => {
+                        let queued: Vec<TrackId> = queued_ids(peer.queue()).cloned().collect();
+                        let freed = cache.clear(&queued);
+                        app.info(format!(
+                            "* deleted {} of downloaded tracks (the queue's are kept)",
+                            megabytes(freed)
+                        ));
+                        None
+                    }
                     Input::Kick(_) if !app.is_host => {
                         app.error("* only the host can kick");
                         None
                     }
                     Input::Kick(name) => Some(Message::Kick { peer: PeerId(name) }),
+                    Input::MaxLength(None) => {
+                        app.show_max_length();
+                        None
+                    }
+                    Input::MaxLength(Some(_)) if !app.is_host => {
+                        app.error("* only the host can change the track length limit");
+                        None
+                    }
+                    Input::MaxLength(Some(ms)) => Some(Message::MaxLength { ms }),
                     Input::Offset(None) => {
                         app.show_offset();
                         None
@@ -294,6 +331,11 @@ async fn session(
             }
         }
     }
+}
+
+/// `12.3 MB`.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
 /// The current track's id, then the upcoming ones.

@@ -1,6 +1,7 @@
 //! What the user typed in a room: a chat line or a `!command`.
 
 use crabwave_core::peer::MAX_OUTPUT_LATENCY_MS;
+use crabwave_core::protocol::{MAX_TRACK_MS, MIN_ROOM_MAX_TRACK_MS, format_length};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -13,10 +14,14 @@ pub enum Input {
     Queue,
     /// Show the room ticket again.
     Ticket,
+    /// Delete downloaded tracks that aren't queued.
+    ClearCache,
     /// Host only: remove someone from the room.
     Kick(String),
     /// Show (`None`) or set the output latency compensation, in ms.
     Offset(Option<i64>),
+    /// Show (`None`) or, host only, set the room's track length limit, in ms.
+    MaxLength(Option<i64>),
     Help,
     Quit,
     /// A mistyped command, with what to tell the user. Never sent as chat.
@@ -31,8 +36,10 @@ commands:
   !pause / !resume             pause or resume for everyone
   !queue                       show the queue
   /ticket                      show the room ticket to share
+  /clear-cache                 delete downloaded tracks that aren't in the queue
   /kick <name>                 (host) remove someone from the room
   /offset [ms]                 play ms ahead for slow audio (Bluetooth: ~150-250)
+  /maxlength [length]          show the longest track the room takes; (host) set it: 3h, 90m, 1h30m
   /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
 
@@ -45,19 +52,22 @@ pub fn parse(line: &str) -> Input {
         "/quit" => return Input::Quit,
         "/ticket" => return Input::Ticket,
         "/help" => return Input::Help,
+        "/clear-cache" => return Input::ClearCache,
         "/kick" => return Input::Invalid("usage: /kick <name>".into()),
         _ => {}
     }
     if let Some(name) = line.strip_prefix("/kick ") {
         return Input::Kick(name.trim().to_owned());
     }
-    let command = match (line.strip_prefix('!'), line.strip_prefix("/offset")) {
-        (Some(command), _) => command,
-        // `/offset` is local, like `/ticket`; other slash lines stay chat.
-        (None, Some(rest)) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-            &line[1..]
-        }
-        _ => return Input::Chat(line.to_owned()),
+    let is_command = |name: &str| {
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
+    let command = match line.strip_prefix('!') {
+        Some(command) => command,
+        // `/offset` and `/maxlength` are commands, like `/ticket`; other slash lines stay chat.
+        None if is_command("/offset") || is_command("/maxlength") => &line[1..],
+        None => return Input::Chat(line.to_owned()),
     };
     let (name, rest) = command
         .split_once(char::is_whitespace)
@@ -71,10 +81,16 @@ pub fn parse(line: &str) -> Input {
         ("queue" | "q", "") => Input::Queue,
         ("help" | "h", "") => Input::Help,
         ("ticket" | "t", "") => Input::Ticket,
+        ("clear-cache", "") => Input::ClearCache,
         ("quit", "") => Input::Quit,
         ("offset", "") => Input::Offset(None),
         ("offset", ms) => match parse_offset(ms) {
             Ok(ms) => Input::Offset(Some(ms)),
+            Err(why) => Input::Invalid(why),
+        },
+        ("maxlength", "") => Input::MaxLength(None),
+        ("maxlength", length) => match parse_length(length) {
+            Ok(ms) => Input::MaxLength(Some(ms)),
             Err(why) => Input::Invalid(why),
         },
         _ => Input::Invalid(format!("unknown command {line:?}, try !help")),
@@ -92,6 +108,40 @@ pub fn parse_offset(text: &str) -> Result<i64, String> {
         _ => Err(format!(
             "offset must be 0 to {MAX_OUTPUT_LATENCY_MS} ms: how late your speakers or headphones play (Bluetooth: ~150-250)"
         )),
+    }
+}
+
+/// A room's track length limit, as typed: hours and minutes (`3h`, `90m`, `90min`, `1h30m`,
+/// `1h 30m`), or a bare number of minutes. [`MIN_ROOM_MAX_TRACK_MS`] to [`MAX_TRACK_MS`].
+pub fn parse_length(text: &str) -> Result<i64, String> {
+    let error = || {
+        format!(
+            "track length must be {} to {}, like 3h, 90m or 1h30m",
+            format_length(MIN_ROOM_MAX_TRACK_MS),
+            format_length(MAX_TRACK_MS)
+        )
+    };
+    let text: String = text.split_whitespace().collect::<String>().to_lowercase();
+    let minutes = if let Ok(minutes) = text.parse::<i64>() {
+        minutes
+    } else {
+        let (hours, rest) = match text.split_once('h') {
+            Some((h, rest)) => (h.parse::<i64>().map_err(|_| error())?, rest),
+            None => (0, text.as_str()),
+        };
+        let rest = rest.trim_end_matches("min").trim_end_matches('m');
+        let minutes = match rest {
+            "" => 0,
+            m => m.parse::<i64>().map_err(|_| error())?,
+        };
+        hours
+            .checked_mul(60)
+            .and_then(|h| h.checked_add(minutes))
+            .ok_or_else(error)?
+    };
+    match minutes.checked_mul(60_000) {
+        Some(ms) if (MIN_ROOM_MAX_TRACK_MS..=MAX_TRACK_MS).contains(&ms) => Ok(ms),
+        _ => Err(error()),
     }
 }
 
@@ -126,6 +176,8 @@ mod tests {
         assert!(matches!(parse("/kick"), Input::Invalid(_)));
         assert_eq!(parse("!ticket"), Input::Ticket);
         assert_eq!(parse("/help"), Input::Help);
+        assert_eq!(parse("/clear-cache"), Input::ClearCache);
+        assert_eq!(parse("!clear-cache"), Input::ClearCache);
     }
 
     #[test]
@@ -150,6 +202,43 @@ mod tests {
         assert_eq!(parse("/offset 1000"), Input::Offset(Some(1000)));
         for bad in ["/offset -50", "/offset 1001", "/offset lots", "/offset 1.5"] {
             assert!(matches!(parse(bad), Input::Invalid(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn track_lengths() {
+        let min = 60_000;
+        assert_eq!(parse("/maxlength"), Input::MaxLength(None));
+        assert_eq!(parse("/maxlength 3h"), Input::MaxLength(Some(180 * min)));
+        assert_eq!(parse("!maxlength 90m"), Input::MaxLength(Some(90 * min)));
+        assert!(matches!(parse("/maxlength soon"), Input::Invalid(_)));
+        assert_eq!(parse("/maxlengths"), Input::Chat("/maxlengths".into()));
+        for (text, minutes) in [
+            ("3h", 180),
+            ("90", 90),
+            ("90m", 90),
+            ("90 min", 90),
+            ("1h30m", 90),
+            ("1h 30m", 90),
+            ("1H30", 90),
+            ("12h", 720),
+            ("1m", 1),
+        ] {
+            assert_eq!(parse_length(text), Ok(minutes * min), "{text}");
+        }
+        for text in [
+            "",
+            "0",
+            "0h",
+            "12h1m",
+            "13h",
+            "-5",
+            "h",
+            "1.5h",
+            "3 hours",
+            "99999999999999h",
+        ] {
+            assert!(parse_length(text).is_err(), "{text}");
         }
     }
 }

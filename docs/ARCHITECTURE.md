@@ -87,8 +87,9 @@ outruns the downloads). The client runs each `PeerEffect::Download` as its own t
 reports back with `download_finished` / `download_failed`.
 
 `crabwave-fetch` kills yt-dlp and reports a failure when a download stalls (no new bytes in
-the cache for 60 s, counting from the start) or runs past 15 minutes (`fetch::Limits`), so a
-hung yt-dlp can't hold the download slot forever. A kill takes yt-dlp's whole process tree
+the cache for 60 s, counting from the start) or runs past 15 minutes plus a quarter of the
+track's length (`fetch::Limits::total_for`: 60 min for a 3 h mix), so a hung yt-dlp can't
+hold the download slot forever. A kill takes yt-dlp's whole process tree
 (ffmpeg too): a process group on Unix, a Job Object on Windows. Each attempt writes into its
 own `.dl-*` directory in the cache and the finished file is renamed into place, so partial
 files (`.part`, `.part-FragN`) are never taken for a track; `Cache::find` also accepts only
@@ -114,9 +115,13 @@ Every peer downloads and plays what any member queues, so downloads are locked d
   Residual risk: inside an allowed extractor, yt-dlp still follows the site's own
   redirects and fetches the media URLs the site hands it (e.g. its CDNs), so a peer's IP
   is visible to those sites, as with any visit.
-- **Size:** the real bounds are the duration (tracks need one, at most 30 min;
-  `--match-filter "!is_live & duration <= 1800"`) and the download timeouts (no progress
-  for 60 s, 15 min in total). `--max-filesize 50M` helps but isn't a hard cap: yt-dlp only
+- **Size:** the real bounds are the duration and the download timeouts. Tracks need a
+  duration, at most the room's limit (3 h by default, set by the host: `max_track_ms`) and
+  never over 12 h (`MAX_TRACK_MS`), which every peer enforces whatever the host says. The
+  download must match the duration the track claims (`--match-filter "!is_live & duration
+  <= <claimed + 10%, at least + 60 s>"`), so a track can't claim 3 min and download for
+  hours. Timeouts: no progress for 60 s, 15 min plus a quarter of the length in total.
+  `--max-filesize` (2 MB per minute, at least 50 MB) helps but isn't a hard cap: yt-dlp only
   enforces it when the server sends a size (not for HLS or chunked downloads).
 - **One entry, the right one:** `--no-playlist --playlist-items 1`, and yt-dlp must print
   exactly one `extractor:id`, equal to the requested id, or the file is deleted. Track ids
@@ -125,8 +130,14 @@ Every peer downloads and plays what any member queues, so downloads are locked d
   not even through a playlist whose second entry is the real video.
 - **Cache:** files are named by the hex of the track id (one name per id, case-safe on
   Windows). The cache is trimmed to 2 GiB after each download, least recently used first,
-  never touching queued tracks or running downloads; attempt directories untouched for an
-  hour (left by a crash) are deleted.
+  never touching queued tracks or running downloads; attempt directories untouched for four
+  hours (left by a crash; the longest download stops after 3 h 15 min) are deleted.
+  Every running crabwave holds a shared lock on `.session.lock` in the cache
+  (`Cache::start_session`); a launch that gets it exclusively (no other crabwave runs)
+  deletes every track first, so sessions start empty. With another one running it deletes
+  nothing: that one may be playing them. It's checked before mpv starts, since a child
+  process between fork and exec briefly holds a copy of the lock. `/clear-cache` deletes
+  everything but the queued tracks and running downloads (`Cache::clear`).
 - **Floods:** chat and queue requests (`add`, `skip`, `pause`, `resume`) are rate-limited
   per peer by the leader, since every accepted request sends the whole queue to everyone.
   The host's own UI never falls behind for good either: it keeps only the latest queue,
@@ -183,8 +194,8 @@ Details in `docs/PROTOCOL.md`; the shape of it:
 offset, latency, download time (and scripted failures), playback rate and audio output
 latency, all in one simulated time. Scenarios in `tests/room_sync.rs` cover skewed clocks,
 late join, drift, pause/resume, skip, track end, slow downloaders, output latency
-compensation, download retries and prefetching, readiness and the host flag, chat floods
-and kicks. They run in milliseconds.
+compensation, download retries and prefetching, readiness and the host flag, chat floods,
+kicks and the room's track length limit. They run in milliseconds.
 
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`

@@ -14,13 +14,14 @@ what each side sees.
 | type | fields | effect |
 |---|---|---|
 | `chat` | `from`, `text` | Relayed to everyone. Leader **replaces `from`** with the real sender, sanitizes `text` (see Rules) and truncates it to 1000 chars. Rate-limited per peer (token bucket: bursts of 5, then 1 per second, `CHAT_BURST` / `CHAT_INTERVAL_MS`); excess is dropped and the sender gets one `notice` per flood. |
-| `add` | `track: TrackRef` | Appended to `upcoming`. The *requesting peer* resolves the query (yt-dlp) first, so the leader does no I/O. Dropped if invalid (see Limits) or if `upcoming` already holds 32 tracks. |
+| `add` | `track: TrackRef` | Appended to `upcoming`. The *requesting peer* resolves the query (yt-dlp) first, so the leader does no I/O. Dropped if invalid (see Limits) or if `upcoming` already holds 32 tracks. Longer than the room's `max_track_ms`: dropped, and the sender gets a `notice` saying the limit. |
 | | | `add`, `skip`, `pause` and `resume` are rate-limited per peer together (bursts of 5, then 1 per second, `REQUEST_BURST` / `REQUEST_INTERVAL_MS`): each one sends the whole queue to everyone. Excess is dropped and the sender gets one `notice` per flood. |
 | `skip` | | Advance to the next track (or stop if none). |
 | `pause` | | Freeze the anchor at the current position. |
 | `resume` | | Re-anchor at `now + 500 ms`. |
 | `ready` | `track: TrackId` | This peer has the file. A track starts when all peers are ready, or after 15 s. Ignored unless the track is queued; the leader forgets it when the track leaves the queue or the peer leaves the room, so peers send it again if that track is queued again (or after rejoining). |
 | `ping` | `sent_at: LocalMs` | Clock sync request. |
+| `max_length` | `ms` | **Host only** (ignored from anyone else, and outside 1 min–12 h): sets the room's track length limit, `QueueState.max_track_ms`, and broadcasts the queue. Tracks already queued stay. |
 | `kick` | `peer: PeerId` | **Host only** (ignored from anyone else, and for the host itself): `peer` gets a `notice`, then its connection is closed and everyone gets a new `roster`. Kicked peers can rejoin with the ticket. To lock out a hostile ex-member, restart with `crabwave host --new-ticket` (a new secret *and* endpoint id): `--new-secret` keeps the endpoint id, so they could still occupy handshake slots. |
 | `hello` | `name`, `secret` | Handshake only: must be the first frame, and only then. `secret` is the room secret from the ticket (32 lowercase hex chars). |
 
@@ -43,8 +44,15 @@ TrackRef   { id: TrackId, url, title, duration_ms: Option<i64> }
 QueueItem  { track: TrackRef, added_by: PeerId }
 Anchor     { at: HostMs, position_ms, paused }
 NowPlaying { item: QueueItem, anchor: Option<Anchor> }   // None = waiting for Ready
-QueueState { version: u64, now_playing: Option<NowPlaying>, upcoming: [QueueItem] }
+QueueState { version: u64, now_playing: Option<NowPlaying>, upcoming: [QueueItem],
+             max_track_ms: i64 }
 ```
+
+`max_track_ms` is the room's track length limit: 3 h unless the host sets another
+(`max_length`), 1 min to 12 h. Added in 0.2.1 without a protocol bump: a queue without it
+comes from an older host, which allowed 30 min (serde default), and older peers ignore the
+field. Those still refuse queues with tracks over 30 min, so mixed rooms only work with
+shorter tracks.
 
 `version` increases on every change; peers ignore a `queue` older than the one they have.
 `readiness` carries no version: it names its track, and clients show it only while that
@@ -61,7 +69,8 @@ track is `now_playing` (a `queue` moving on arrives before the matching `readine
   leader (`protocol::sanitize_display`). Clients sanitize again before printing, so they don't
   have to trust the host with their terminal.
 - Peers don't trust the host with what they download either: a `queue` with a track that
-  breaks the limits below (link, duration), more than 32 upcoming tracks or a negative
+  breaks the limits below (link, duration up to the 12 h ceiling, whatever the room's
+  limit), a `max_track_ms` outside 1 min–12 h, more than 32 upcoming tracks or a negative
   position is ignored whole (the user sees one warning, at most once a minute), and each
   peer checks the link again before running yt-dlp.
   A `pong` counts only if it echoes the `sent_at` of a ping this peer sent.
@@ -76,7 +85,7 @@ Chosen so that every message, including a full `queue`, fits in one 64 KiB frame
 | `upcoming` | 32 tracks (`MAX_UPCOMING`) |
 | `TrackRef.id` | 1–64 bytes of printable ASCII, starting with `youtube:`, `soundcloud:` or `bandcamp:` (`link::ALLOWED_ID_PREFIXES`), otherwise the `add` is dropped |
 | `TrackRef.url` | 1–512 bytes of printable ASCII, and an allowed link: `https://` on YouTube (`youtube.com`, `www.`/`m.`/`music.youtube.com`, `youtu.be`), SoundCloud (`soundcloud.com`, `www.`/`m.`) or Bandcamp (`bandcamp.com`, `<artist>.bandcamp.com`), with no userinfo, port, IP literal or punycode (`link::ALLOWED_HOSTS`). Otherwise the `add` is dropped |
-| `TrackRef.duration_ms` | required, 1 ms to 30 min (`MAX_TRACK_MS`): no live streams. Otherwise the `add` is dropped |
+| `TrackRef.duration_ms` | required, 1 ms to the room's `max_track_ms` (3 h by default), and never over 12 h (`MAX_TRACK_MS`, checked by every peer): no live streams. Otherwise the `add` is dropped |
 | `TrackRef.title` | sanitized, truncated to 100 chars |
 | chat `text` | sanitized, truncated to 1000 chars |
 | name | 1–32 chars, no control or invisible characters |

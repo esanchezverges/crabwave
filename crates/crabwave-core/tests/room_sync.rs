@@ -780,3 +780,68 @@ fn a_pause_resume_flood_does_not_swamp_a_slow_honest_peer() {
     );
     assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
 }
+
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
+#[test]
+fn tracks_up_to_the_room_limit_play_and_longer_ones_are_refused_with_a_reason() {
+    use crabwave_core::protocol::DEFAULT_ROOM_MAX_TRACK_MS;
+    let mut sim = room();
+    assert_eq!(sim.queue().max_track_ms, DEFAULT_ROOM_MAX_TRACK_MS);
+    // A 2 h mix fits the default 3 h: everyone downloads and plays it.
+    add(&mut sim, "ana", "mix", 2 * HOUR_MS);
+    sim.run_for(8_000);
+    assert_eq!(sim.now_playing(), tid("mix"));
+    for name in ["host", "ana", "ben"] {
+        assert_eq!(sim.loaded(name), tid("mix"), "{name}");
+    }
+    assert!(sim.run_tracking_spread(5_000) < DRIFT_THRESHOLD_MS);
+
+    // 4 h is over the room's limit: dropped, and only the sender hears why.
+    add(&mut sim, "ben", "marathon", 4 * HOUR_MS);
+    sim.run_for(500);
+    assert!(sim.queue().upcoming.is_empty());
+    let notices = sim.notices_seen_by("ben");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("at most 3 h"), "{notices:?}");
+    assert!(sim.notices_seen_by("ana").is_empty());
+}
+
+#[test]
+fn the_host_sets_the_track_limit_for_everyone() {
+    use crabwave_core::protocol::MAX_TRACK_MS;
+    let mut sim = room();
+    let limit_seen =
+        |sim: &Sim| ["host", "ana", "ben"].map(|name| sim.peer(name).queue().max_track_ms);
+    add(&mut sim, "ana", "mix", 2 * HOUR_MS);
+    sim.run_for(500);
+
+    // Only the host can change it.
+    sim.send("ana", Message::MaxLength { ms: 10 * HOUR_MS });
+    sim.run_for(500);
+    assert_eq!(limit_seen(&sim), [3 * HOUR_MS; 3]);
+
+    // Lowering it reaches everyone; what is queued already stays.
+    sim.send("host", Message::MaxLength { ms: 20 * 60_000 });
+    sim.run_for(500);
+    assert_eq!(limit_seen(&sim), [20 * 60_000; 3]);
+    assert_eq!(sim.now_playing(), tid("mix"));
+    add(&mut sim, "ben", "long-song", 25 * 60_000);
+    sim.run_for(500);
+    assert!(sim.queue().upcoming.is_empty());
+    assert!(sim.notices_seen_by("ben")[0].contains("at most 20 min"));
+
+    // Raising it lets longer tracks in, up to the ceiling every peer enforces.
+    sim.send("host", Message::MaxLength { ms: 5 * HOUR_MS });
+    sim.run_for(500);
+    add(&mut sim, "ben", "set", 4 * HOUR_MS);
+    sim.run_for(500);
+    assert_eq!(sim.queue().upcoming.len(), 1);
+
+    // Limits outside 1 min to 12 h are ignored.
+    for ms in [MAX_TRACK_MS + 1, 59_999, 0, -1] {
+        sim.send("host", Message::MaxLength { ms });
+    }
+    sim.run_for(500);
+    assert_eq!(limit_seen(&sim), [5 * HOUR_MS; 3]);
+}

@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+use crabwave_core::protocol::format_length;
 use crabwave_net::{ConnStatus, Path as NetPath};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -214,7 +215,11 @@ fn render_queue(app: &App, f: &mut Frame, area: Rect) {
             Line::from(spans)
         })
         .collect();
-    let title = format!(" Queue ({}) ", app.queue.upcoming.len());
+    let title = format!(
+        " Queue ({}) · max {} ",
+        app.queue.upcoming.len(),
+        format_length(app.queue.max_track_ms)
+    );
     let paragraph = if lines.is_empty() {
         Paragraph::new("empty").dim()
     } else {
