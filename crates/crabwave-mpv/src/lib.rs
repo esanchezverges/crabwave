@@ -135,6 +135,22 @@ impl Mpv {
             .map(drop)
     }
 
+    /// mpv's own volume, 0 to 100 (higher values are clamped: above 100 mpv amplifies,
+    /// which distorts). Only loudness changes, not timing. Kept across tracks.
+    pub async fn set_volume(&self, percent: u8) -> Result<()> {
+        self.command(json!(["set_property", "volume", percent.min(100)]))
+            .await
+            .map(drop)
+    }
+
+    /// mpv's volume in percent.
+    pub async fn volume(&self) -> Result<f64> {
+        self.command(json!(["get_property", "volume"]))
+            .await?
+            .as_f64()
+            .context("mpv volume is not a number")
+    }
+
     pub async fn set_paused(&self, paused: bool) -> Result<()> {
         self.command(json!(["set_property", "pause", paused]))
             .await

@@ -61,9 +61,10 @@ pub fn render(app: &App, f: &mut Frame) {
 fn render_now_playing(app: &App, f: &mut Frame, area: Rect) {
     let role = if app.is_host { " · hosting" } else { "" };
     let block = Block::bordered().title(format!(
-        " crabwave · you are {}{role}{} ",
+        " crabwave · you are {}{role}{}{} ",
         show(&app.me),
-        offset_text(app.offset_ms)
+        offset_text(app.offset_ms),
+        volume_text(app.volume)
     ));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -277,6 +278,15 @@ fn render_people(app: &App, f: &mut Frame, area: Rect) {
     );
 }
 
+/// Your volume, unless it's full, for the title: ` · vol 70%`.
+fn volume_text(percent: u8) -> String {
+    if percent == 100 {
+        String::new()
+    } else {
+        format!(" · vol {percent}%")
+    }
+}
+
 /// The output latency compensation, if any, for titles: ` · offset +200 ms`.
 fn offset_text(ms: i64) -> String {
     if ms == 0 {
@@ -483,12 +493,13 @@ mod tests {
     fn offset_and_download_retries_are_shown() {
         let mut app = host_app();
         app.set_offset(200);
+        app.set_volume(70);
         app.set_queue(state(Some(("Song", Some(false))), &["Flaky", "Broken"]));
         app.set_download(TrackId("Flaky".into()), Download::Retrying { failures: 2 });
         app.set_download(TrackId("Broken".into()), Download::Failed);
         let screen = draw(&app, 120, 24);
         for expected in [
-            "you are eric · hosting · offset +200 ms",
+            "you are eric · hosting · offset +200 ms · vol 70%",
             "(you, host) · offset +200 ms",
             "1. ↻ Flaky [1:01] · ana · failed 2×, retrying",
             "2. ✗ Broken [1:01] · ana · download failed",

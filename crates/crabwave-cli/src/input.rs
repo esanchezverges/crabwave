@@ -20,6 +20,8 @@ pub enum Input {
     Kick(String),
     /// Show (`None`) or set the output latency compensation, in ms.
     Offset(Option<i64>),
+    /// Show (`None`) or set your own volume, 0 to 100 %.
+    Volume(Option<u8>),
     /// Show (`None`) or, host only, set the room's track length limit, in ms.
     MaxLength(Option<i64>),
     Help,
@@ -39,6 +41,7 @@ commands:
   /clear-cache                 delete downloaded tracks that aren't in the queue
   /kick <name>                 (host) remove someone from the room
   /offset [ms]                 play ms ahead for slow audio (Bluetooth: ~150-250)
+  /volume [0-100]              your volume (only yours); alone, shows it
   /maxlength [length]          show the longest track the room takes; (host) set it: 3h, 90m, 1h30m
   /quit                        leave the room (or Ctrl-C)
 anything else is sent as chat.";
@@ -65,8 +68,11 @@ pub fn parse(line: &str) -> Input {
     };
     let command = match line.strip_prefix('!') {
         Some(command) => command,
-        // `/offset` and `/maxlength` are commands, like `/ticket`; other slash lines stay chat.
-        None if is_command("/offset") || is_command("/maxlength") => &line[1..],
+        // `/offset`, `/volume` and `/maxlength` are commands, like `/ticket`; other slash
+        // lines stay chat.
+        None if is_command("/offset") || is_command("/volume") || is_command("/maxlength") => {
+            &line[1..]
+        }
         None => return Input::Chat(line.to_owned()),
     };
     let (name, rest) = command
@@ -83,6 +89,11 @@ pub fn parse(line: &str) -> Input {
         ("ticket" | "t", "") => Input::Ticket,
         ("clear-cache", "") => Input::ClearCache,
         ("quit", "") => Input::Quit,
+        ("volume" | "vol", "") => Input::Volume(None),
+        ("volume" | "vol", percent) => match parse_volume(percent) {
+            Ok(percent) => Input::Volume(Some(percent)),
+            Err(why) => Input::Invalid(why),
+        },
         ("offset", "") => Input::Offset(None),
         ("offset", ms) => match parse_offset(ms) {
             Ok(ms) => Input::Offset(Some(ms)),
@@ -94,6 +105,15 @@ pub fn parse(line: &str) -> Input {
             Err(why) => Input::Invalid(why),
         },
         _ => Input::Invalid(format!("unknown command {line:?}, try !help")),
+    }
+}
+
+/// A volume, as typed (`70` or `70%`): 0 to 100.
+pub fn parse_volume(text: &str) -> Result<u8, String> {
+    let digits = text.trim().trim_end_matches('%').trim_end();
+    match digits.parse::<u8>() {
+        Ok(percent) if percent <= 100 => Ok(percent),
+        _ => Err("volume must be 0 to 100 (%)".into()),
     }
 }
 
@@ -190,6 +210,25 @@ mod tests {
         // Other slash lines are chat, as before.
         assert_eq!(parse("/shrug"), Input::Chat("/shrug".into()));
         assert_eq!(parse("/offsets"), Input::Chat("/offsets".into()));
+    }
+
+    #[test]
+    fn volume() {
+        assert_eq!(parse("/volume"), Input::Volume(None));
+        assert_eq!(parse("/volume 70"), Input::Volume(Some(70)));
+        assert_eq!(parse("/volume 70%"), Input::Volume(Some(70)));
+        assert_eq!(parse("!vol 0"), Input::Volume(Some(0)));
+        assert_eq!(parse("/volume 100"), Input::Volume(Some(100)));
+        for bad in [
+            "/volume -5",
+            "/volume 101",
+            "/volume 300",
+            "/volume loud",
+            "/volume 5.5",
+        ] {
+            assert!(matches!(parse(bad), Input::Invalid(_)), "{bad}");
+        }
+        assert_eq!(parse("/volumes"), Input::Chat("/volumes".into()));
     }
 
     #[test]

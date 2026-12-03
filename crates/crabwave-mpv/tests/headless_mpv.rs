@@ -112,6 +112,37 @@ async fn load_seek_pause_and_stop() -> Result<()> {
 
 /// Files from other peers are played as media, never followed to other files or URLs.
 #[tokio::test]
+async fn volume_is_set_capped_and_kept_across_tracks() -> Result<()> {
+    if !have_mpv() {
+        return Ok(());
+    }
+    let dir = scratch_dir("volume");
+    let wav = dir.join("tone.wav");
+    write_wav(&wav, 5)?;
+    let (mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
+    assert_eq!(mpv.volume().await?, 100.0, "full by default");
+
+    mpv.set_volume(40).await?;
+    assert_eq!(mpv.volume().await?, 40.0);
+    // A new track keeps it.
+    mpv.load(&wav, 0, false).await?;
+    wait_for_position(&mpv).await?;
+    mpv.load(&wav, 1_000, true).await?;
+    wait_for_position(&mpv).await?;
+    assert_eq!(mpv.volume().await?, 40.0);
+
+    // Never above 100: mpv would amplify (and distort).
+    mpv.set_volume(250).await?;
+    assert_eq!(mpv.volume().await?, 100.0);
+    mpv.set_volume(0).await?;
+    assert_eq!(mpv.volume().await?, 0.0);
+
+    mpv.quit().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn references_inside_files_are_not_followed() -> Result<()> {
     if !have_mpv() {
         return Ok(());
