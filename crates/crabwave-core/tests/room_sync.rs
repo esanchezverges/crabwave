@@ -912,6 +912,9 @@ fn a_playlist_longer_than_the_queue_stops_when_it_is_full() {
     assert_eq!(sim.queue_full.len(), 1, "{:?}", sim.queue_full);
     assert!((8..=9).contains(&dropped), "dropped {dropped}");
     assert!(sim.notices_seen_by("ana").is_empty());
+}
+
+#[test]
 fn a_paused_player_that_reports_low_is_not_seeked_every_second() {
     // Like mpv on PulseAudio: paused, it reports ~110 ms below where it was told to hold,
     // and seeking again doesn't change that. Re-seeking every second was a loop.
