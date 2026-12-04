@@ -1,5 +1,5 @@
 //! What a room's screen shows, as plain state updated from events: messages from the room,
-//! keys, player positions, downloads, connection snapshots. No I/O here: `room` feeds it,
+//! keys, the track's position, downloads, connection snapshots. No I/O here: `room` feeds it,
 //! `ui::render` draws it (TUI) or `room` prints its log (`--plain`).
 
 use std::collections::{HashMap, VecDeque};
@@ -76,7 +76,8 @@ pub enum PlayState {
 pub struct Playing<'a> {
     pub item: &'a QueueItem,
     pub state: PlayState,
-    /// Where the local player is, clamped to the track's length. `None` until it reports.
+    /// Where the track is in the room, clamped to the track's length. `None` until the
+    /// clock is synced.
     pub position_ms: Option<i64>,
     pub download: Option<Download>,
 }
@@ -105,7 +106,7 @@ pub struct App {
     /// Who has which track, from the leader: (track, ready peers).
     pub readiness: Option<(Option<TrackId>, Vec<PeerId>)>,
     pub conns: Vec<ConnStatus>,
-    /// What the local player last reported.
+    /// Where the track is in the room (`Peer::room_position`), not mpv's report.
     pub position_ms: Option<i64>,
     pub downloads: HashMap<TrackId, Download>,
     /// Output latency compensation: how far ahead of the room this peer plays.

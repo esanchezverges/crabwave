@@ -38,7 +38,8 @@ The host is also a normal `Peer`, talking to its own `Leader` over a loopback.
 - `room`: the session loop. Feeds `Peer` (messages, ticks with mpv's position, finished
   downloads), carries out its effects, and reports everything to an `App`.
 - `app`: `App`, the screen's state as plain data: queue, roster, connection snapshots
-  (`Link::connections()`, polled every tick), player position, per-track download state, a
+  (`Link::connections()`, polled every tick), the track's position in the room
+  (`Peer::room_position`, from the anchor and the synced clock, not mpv's report), per-track download state, a
   bounded log (chat + room events), and the input line. Updated by methods per event,
   including `on_key`, which edits the input and returns `Submit(line)` / `Quit`. No I/O, so
   its transitions are unit-tested.
@@ -64,7 +65,13 @@ which prints each new log line once. Ctrl-C and `/quit` leave through the same p
 - **Late join:** the joiner downloads, then loads straight at the expected position.
 - **Drift:** each tick, peers compare the player's reported position with the expected one
   and seek if it is more than 250 ms off while playing (20 ms while held), with a 1 s
-  cooldown between seeks.
+  cooldown between seeks. While held, a position the player was already told to hold at
+  isn't checked again: real outputs (PulseAudio at least) report a paused position
+  ~100 ms below it, and re-seeking every second wouldn't change that.
+- **Display:** the time shown is the room's (`Peer::room_position`), not mpv's `time-pos`.
+  Right after a seek mpv reports the target, then drops back by its output buffer
+  (~0.5 s with PulseAudio) before climbing again, so its report goes back and forth around
+  every correction.
 - **Output latency (`--offset` / `/offset`):** sync aligns what mpv *decodes*, but a slow
   output (Bluetooth: 100–300 ms) plays it later. A peer with output latency `L` computes its
   expected position at `host_now + L`, so it starts `L` early and stays `L` ahead while
@@ -180,7 +187,8 @@ Details in `docs/PROTOCOL.md`; the shape of it:
 - **Output latency is set by hand** (`--offset`). mpv's own `ao` latency estimate could
   fill it in automatically later; whether a value *sounds* right is up to the listener.
 - **mpv `--ao=null` (tests only)** reports the position minus a fake ~180 ms buffer while
-  paused after a seek. Real outputs report it exactly. Don't tune `HOLD_TOLERANCE_MS`
+  paused after a seek. PulseAudio does the same (~110 ms measured), so a held position
+  is not re-checked once the player has been told it (see Drift). Don't tune `HOLD_TOLERANCE_MS`
   against `--ao=null` numbers.
 - **Direct vs relayed.** `Link::connections()` reads iroh's *selected* path live: a joiner
   sees its connection to the host, the host one entry per joined peer. Over the internet a
