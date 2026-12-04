@@ -208,6 +208,20 @@ async fn session(
                         None
                     }
                     Input::MaxLength(Some(ms)) => Some(Message::MaxLength { ms }),
+                    Input::Volume(None) => {
+                        app.show_volume();
+                        None
+                    }
+                    Input::Volume(Some(percent)) => {
+                        match mpv.set_volume(percent).await {
+                            Ok(()) => {
+                                app.set_volume(percent);
+                                app.show_volume();
+                            }
+                            Err(e) => app.error(format!("* could not set the volume: {e:#}")),
+                        }
+                        None
+                    }
                     Input::Offset(None) => {
                         app.show_offset();
                         None

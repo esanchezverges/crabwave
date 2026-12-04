@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### New
+- **`/volume 70`** sets your own volume (0–100 %, only yours: nothing goes over the network),
+  shown in the header; `/volume` alone shows it. Kept across tracks for the session.
 - **Longer tracks, set per room:** rooms take tracks of up to **3 hours** (was 30 min).
   The host picks another limit with `crabwave host --max-length 90m` (1m to 12h) or
   `/maxlength 5h` while the room runs; everyone sees it in the Queue pane's title, and a

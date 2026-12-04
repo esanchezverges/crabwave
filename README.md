@@ -149,6 +149,7 @@ Type to chat, or:
 | `!queue` | list the queue in the chat |
 | `/ticket` | show the ticket again, alone on screen so it's easy to copy |
 | `/offset [ms]` | play ahead to make up for slow audio output (see below); alone, shows it |
+| `/volume [0-100]` | your own volume (nobody else's changes); alone, shows it. Below 100 % it shows in the header |
 | `/maxlength [length]` | show the longest track the room takes; the host can set it (`3h`, `90m`, `1h30m`; 1m to 12h) |
 | `/clear-cache` | delete your downloaded tracks, except the ones in the queue |
 | `/kick <name>` | host only: remove someone (they can rejoin with the ticket; restart with `--new-ticket` to lock them out) |

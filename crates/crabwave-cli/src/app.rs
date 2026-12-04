@@ -110,6 +110,8 @@ pub struct App {
     pub downloads: HashMap<TrackId, Download>,
     /// Output latency compensation: how far ahead of the room this peer plays.
     pub offset_ms: i64,
+    /// Your own player's volume, 0 to 100 (`/volume`).
+    pub volume: u8,
     pub view: View,
     /// Chat pane lines scrolled up from the bottom (0 = following new lines).
     pub scroll: usize,
@@ -139,6 +141,7 @@ impl App {
             position_ms: None,
             downloads: HashMap::new(),
             offset_ms: 0,
+            volume: 100,
             view: View::Room,
             scroll: 0,
             log: VecDeque::new(),
@@ -236,6 +239,18 @@ impl App {
             line.push_str(". /maxlength <length> to change it, like 3h or 90m");
         }
         self.info(line);
+    }
+
+    pub fn set_volume(&mut self, percent: u8) {
+        self.volume = percent.min(100);
+    }
+
+    /// `/volume`, alone or after a change.
+    pub fn show_volume(&mut self) {
+        self.info(format!(
+            "* volume: {}% (only yours). /volume <0-100> to change it",
+            self.volume
+        ));
     }
 
     /// `/offset` without a value.
