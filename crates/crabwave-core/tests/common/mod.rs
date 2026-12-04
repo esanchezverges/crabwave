@@ -32,6 +32,9 @@ pub struct PeerSpec {
     /// The leader's link to this peer, in bytes per ms (1 = 1 kB/s); `None` = unlimited.
     /// Messages are sent one after another, so a slow link builds up an outbox.
     pub bandwidth: Option<i64>,
+    /// While paused, the player reports this much less than where it is, like mpv on a
+    /// real output (it subtracts its audio buffer: ~110 ms on PulseAudio).
+    pub paused_report_lag_ms: i64,
 }
 
 impl Default for PeerSpec {
@@ -43,6 +46,7 @@ impl Default for PeerSpec {
             playback_rate: 1.0,
             output_latency_ms: 0,
             bandwidth: None,
+            paused_report_lag_ms: 0,
         }
     }
 }
@@ -63,17 +67,29 @@ struct FakePlayer {
     base_t: i64,
     paused: bool,
     rate: f64,
+    paused_report_lag: i64,
 }
 
 impl FakePlayer {
-    fn new(rate: f64) -> Self {
+    fn new(rate: f64, paused_report_lag: i64) -> Self {
         Self {
             loaded: None,
             base_pos: 0.0,
             base_t: 0,
             paused: false,
             rate,
+            paused_report_lag,
         }
+    }
+
+    /// What the player tells the peer (see [`PeerSpec::paused_report_lag_ms`]).
+    fn reported(&self, t: i64) -> Option<i64> {
+        let lag = if self.paused {
+            self.paused_report_lag
+        } else {
+            0
+        };
+        Some(self.position(t)? - lag)
     }
 
     fn position_f(&self, t: i64) -> Option<f64> {
@@ -119,6 +135,8 @@ struct SimPeer {
     attempts: HashMap<TrackId, u32>,
     /// Downloads cancelled, in order.
     cancelled: Vec<TrackId>,
+    /// Seeks the peer asked its player for.
+    seeks: usize,
     /// Downloads in flight now, and the most ever at once.
     active: usize,
     max_active: usize,
@@ -137,7 +155,8 @@ impl SimPeer {
         Self {
             spec,
             peer: Peer::new(now),
-            player: FakePlayer::new(spec.playback_rate),
+            player: FakePlayer::new(spec.playback_rate, spec.paused_report_lag_ms),
+            seeks: 0,
             fail_plan: HashMap::new(),
             attempts: HashMap::new(),
             cancelled: Vec::new(),
@@ -401,7 +420,7 @@ impl Sim {
         let ids: Vec<PeerId> = self.peers.keys().cloned().collect();
         for peer in ids {
             let p = self.peers.get_mut(&peer).unwrap();
-            let observed = p.player.position(t);
+            let observed = p.player.reported(t);
             let fx = p.peer.tick(t + p.spec.clock_offset, observed);
             self.route_peer(&peer, fx);
         }
@@ -526,7 +545,12 @@ impl Sim {
                     p.active -= before - self.downloads.len();
                     p.cancelled.push(track);
                 }
-                PeerEffect::Player(cmd) => p.player.apply(cmd, t),
+                PeerEffect::Player(cmd) => {
+                    if matches!(cmd, PlayerCmd::Seek(_)) {
+                        p.seeks += 1;
+                    }
+                    p.player.apply(cmd, t)
+                }
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
                 PeerEffect::Warning(text) => self.warnings.push((peer.clone(), text)),
                 PeerEffect::QueueFull { dropped } => self.queue_full.push((peer.clone(), dropped)),
@@ -573,6 +597,17 @@ impl Sim {
     /// The last readiness `name` received: (track, who has it).
     pub fn readiness_seen_by(&self, name: &str) -> Option<(Option<TrackId>, Vec<PeerId>)> {
         self.peers[&id(name)].readiness.clone()
+    }
+
+    /// Seeks `name` has asked its player for so far.
+    pub fn seeks(&self, name: &str) -> usize {
+        self.peers[&id(name)].seeks
+    }
+
+    /// The position `name` shows on screen (`Peer::room_position`).
+    pub fn room_position(&self, name: &str) -> Option<i64> {
+        let p = &self.peers[&id(name)];
+        p.peer.room_position(self.t + p.spec.clock_offset)
     }
 
     pub fn position(&self, name: &str) -> Option<i64> {
