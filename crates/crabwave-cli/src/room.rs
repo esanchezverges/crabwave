@@ -301,7 +301,9 @@ async fn session(
             _ = tick.tick() => match mpv.position_ms().await {
                 Ok(position) => {
                     stall.recovered(app);
-                    app.set_position(position);
+                    // The room's clock, not mpv's report: that one jumps back and forth
+                    // around every drift correction.
+                    app.set_position(peer.room_position(now()));
                     app.set_connections(link.connections());
                     peer.tick(now(), position)
                 }

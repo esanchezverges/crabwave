@@ -845,3 +845,66 @@ fn the_host_sets_the_track_limit_for_everyone() {
     sim.run_for(500);
     assert_eq!(limit_seen(&sim), [5 * HOUR_MS; 3]);
 }
+
+#[test]
+fn a_paused_player_that_reports_low_is_not_seeked_every_second() {
+    // Like mpv on PulseAudio: paused, it reports ~110 ms below where it was told to hold,
+    // and seeking again doesn't change that. Re-seeking every second was a loop.
+    let lagging = PeerSpec {
+        paused_report_lag_ms: 110,
+        ..Default::default()
+    };
+    let mut sim = Sim::new("host", lagging);
+    sim.join("ana", lagging);
+    sim.run_for(2_000);
+    add(&mut sim, "host", "song", 120_000);
+    sim.run_for(10_000);
+
+    sim.send("host", Message::Pause);
+    sim.run_for(1_000);
+    let seeks = (sim.seeks("host"), sim.seeks("ana"));
+    sim.run_for(10_000);
+    assert_eq!(
+        (sim.seeks("host"), sim.seeks("ana")),
+        seeks,
+        "re-seeked while held"
+    );
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+
+    sim.send("ana", Message::Resume);
+    sim.run_for(3_000);
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn the_shown_position_only_moves_forward_while_the_player_is_corrected() {
+    // A player 2% fast is seeked back every few seconds; what the screen shows (the
+    // room's position) must not follow it back.
+    let mut sim = room();
+    sim.join(
+        "fast",
+        PeerSpec {
+            playback_rate: 1.02,
+            ..Default::default()
+        },
+    );
+    add(&mut sim, "ana", "song", 120_000);
+    sim.run_for(12_000);
+    let (mut shown, mut played) = (sim.room_position("fast"), sim.position("fast"));
+    let mut player_went_back = false;
+    for _ in 0..3_000 {
+        sim.step();
+        let (now_shown, now_played) = (sim.room_position("fast"), sim.position("fast"));
+        assert!(
+            now_shown >= shown,
+            "shown went back: {shown:?} -> {now_shown:?}"
+        );
+        player_went_back |= now_played < played;
+        (shown, played) = (now_shown, now_played);
+    }
+    assert!(
+        player_went_back,
+        "the scenario should make the player seek back"
+    );
+    assert!(sim.seeks("fast") >= 2);
+}

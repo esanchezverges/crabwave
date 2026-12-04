@@ -103,6 +103,10 @@ pub struct Peer {
     loaded: Option<TrackId>,
     paused: bool,
     last_seek_at: Option<LocalMs>,
+    /// While held: the position the player was last told to hold at. Real audio outputs
+    /// report a paused position ~100-200 ms below it (mpv subtracts its output buffer),
+    /// and seeking again doesn't change that, so it is not re-checked against the report.
+    held_at: Option<i64>,
     next_ping_at: LocalMs,
     /// `sent_at` of pings not answered yet: a pong must echo one of them.
     pings: VecDeque<LocalMs>,
@@ -127,6 +131,7 @@ impl Peer {
             loaded: None,
             paused: false,
             last_seek_at: None,
+            held_at: None,
             next_ping_at: now,
             pings: VecDeque::new(),
             warned_invalid_queue_at: None,
@@ -275,6 +280,17 @@ impl Peer {
     }
 
     /// Call regularly (e.g. every 50 ms) with the position the player reports.
+    /// Where the current track is in the room right now, for display: the leader's anchor
+    /// read with the synced clock, not the player's report. The report jumps around every
+    /// correction (right after a seek, mpv reports the target, then drops back by its
+    /// output buffer), while this only moves forward while playing. `None` until the
+    /// clock is synced or the track has started.
+    pub fn room_position(&self, now: LocalMs) -> Option<i64> {
+        let host_now = self.clock.to_host(now)?;
+        let anchor = self.queue.now_playing.as_ref()?.anchor?;
+        Some(anchor.position_at(host_now).max(0))
+    }
+
     pub fn tick(&mut self, now: LocalMs, observed_position: Option<i64>) -> Vec<PeerEffect> {
         let mut out: Vec<PeerEffect> = self.next_download(now).into_iter().collect();
         if now >= self.next_ping_at {
@@ -324,6 +340,7 @@ impl Peer {
             }));
             self.loaded = Some(track);
             self.paused = hold;
+            self.held_at = hold.then_some(position);
             self.last_seek_at = Some(now);
             self.resync = false;
             return out;
@@ -333,7 +350,12 @@ impl Peer {
         if pausing {
             out.push(PeerEffect::Player(PlayerCmd::SetPaused(true)));
         }
-        if let Some(observed) = observed_position {
+        // Already told to hold here: the report can't tell us more (see `held_at`).
+        let held_here = hold && !self.resync && self.held_at == Some(position);
+        if !hold {
+            self.held_at = None;
+        }
+        if let Some(observed) = observed_position.filter(|_| !held_here) {
             let tolerance = if hold || self.resync {
                 HOLD_TOLERANCE_MS
             } else if starting {
@@ -350,6 +372,9 @@ impl Peer {
             if observed.saturating_sub(position).saturating_abs() > tolerance && cooled_down {
                 out.push(PeerEffect::Player(PlayerCmd::Seek(position)));
                 self.last_seek_at = Some(now);
+                if hold {
+                    self.held_at = Some(position);
+                }
             }
             self.resync = false;
         }
