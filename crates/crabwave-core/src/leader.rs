@@ -60,7 +60,7 @@ pub enum LeaderEffect {
 /// A token bucket for one peer and one kind of message, in "ms of credit": each message
 /// costs `interval` ms, credit refills 1 per ms up to `burst` messages.
 #[derive(Debug, Clone, Copy)]
-struct Bucket {
+pub(crate) struct Bucket {
     credit: i64,
     at: HostMs,
     burst: i64,
@@ -71,7 +71,7 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn new(burst: i64, interval: i64, now: HostMs) -> Self {
+    pub(crate) fn new(burst: i64, interval: i64, now: HostMs) -> Self {
         Self {
             credit: burst * interval,
             at: now,
@@ -81,8 +81,8 @@ impl Bucket {
         }
     }
 
-    /// Takes one message's credit if there is enough.
-    fn take(&mut self, now: HostMs) -> bool {
+    /// Adds the credit earned since the last call.
+    fn refill(&mut self, now: HostMs) {
         let full = self.burst * self.interval;
         let elapsed = now.saturating_sub(self.at).max(0);
         self.credit = self.credit.saturating_add(elapsed).min(full);
@@ -90,6 +90,17 @@ impl Bucket {
         if self.credit == full {
             self.warned = false;
         }
+    }
+
+    /// Whether there is credit for `messages` messages now.
+    pub(crate) fn has(&mut self, messages: i64, now: HostMs) -> bool {
+        self.refill(now);
+        self.credit >= messages * self.interval
+    }
+
+    /// Takes one message's credit if there is enough.
+    pub(crate) fn take(&mut self, now: HostMs) -> bool {
+        self.refill(now);
         if self.credit >= self.interval {
             self.credit -= self.interval;
             true

@@ -845,3 +845,71 @@ fn the_host_sets_the_track_limit_for_everyone() {
     sim.run_for(500);
     assert_eq!(limit_seen(&sim), [5 * HOUR_MS; 3]);
 }
+
+#[test]
+fn a_playlist_is_queued_whole_in_order_without_hitting_the_rate_limit() {
+    let mut sim = room();
+    let tracks: Vec<_> = (0..20).map(|i| track(&format!("p{i}"), 120_000)).collect();
+    sim.add_many("ana", tracks);
+    // Halfway through, ana pauses and resumes: her own requests still go through.
+    sim.run_for(8_000);
+    assert!(sim.peer("ana").pending_adds() > 0, "still trickling in");
+    sim.request("ana", Message::Pause);
+    sim.run_for(500);
+    assert!(
+        sim.queue()
+            .now_playing
+            .as_ref()
+            .unwrap()
+            .anchor
+            .unwrap()
+            .paused
+    );
+    sim.request("ana", Message::Resume);
+    sim.run_for(25_000);
+
+    let queued: Vec<_> = sim
+        .queue()
+        .now_playing
+        .iter()
+        .map(|np| &np.item)
+        .chain(&sim.queue().upcoming)
+        .map(|item| item.track.id.0.clone())
+        .collect();
+    let expected: Vec<_> = (0..20).map(|i| format!("youtube:p{i}")).collect();
+    assert_eq!(queued, expected);
+    assert_eq!(sim.peer("ana").pending_adds(), 0);
+    assert!(
+        sim.notices_seen_by("ana").is_empty(),
+        "{:?}",
+        sim.notices_seen_by("ana")
+    );
+    assert!(
+        !sim.queue()
+            .now_playing
+            .as_ref()
+            .unwrap()
+            .anchor
+            .unwrap()
+            .paused
+    );
+    assert!(sim.position("ben").unwrap() > 0, "room keeps playing");
+}
+
+#[test]
+fn a_playlist_longer_than_the_queue_stops_when_it_is_full() {
+    let mut sim = room();
+    let tracks: Vec<_> = (0..MAX_UPCOMING + 10)
+        .map(|i| track(&format!("p{i}"), 120_000))
+        .collect();
+    sim.add_many("ana", tracks);
+    sim.run_for(60_000);
+
+    // One plays, MAX_UPCOMING wait; the rest are dropped, and ana is told how many.
+    assert_eq!(sim.queue().upcoming.len(), MAX_UPCOMING);
+    assert_eq!(sim.peer("ana").pending_adds(), 0);
+    let dropped: usize = sim.queue_full.iter().map(|(_, n)| n).sum();
+    assert_eq!(sim.queue_full.len(), 1, "{:?}", sim.queue_full);
+    assert!((8..=9).contains(&dropped), "dropped {dropped}");
+    assert!(sim.notices_seen_by("ana").is_empty());
+}

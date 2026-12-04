@@ -107,7 +107,18 @@ Every peer downloads and plays what any member queues, so downloads are locked d
   terms are passed as `ytsearch1:<terms>`, so text that looks like a URL is never fetched.
   YouTube links are rebuilt as `https://www.youtube.com/watch?v=<id>` before resolving
   (`link::single_track`), so a video shared from a playlist or radio (`&list=…`) resolves
-  without loading YouTube's playlist extractor; links without a single video are refused.
+  without loading YouTube's playlist extractor; links without a single video are refused,
+  except YouTube playlists (below).
+- **Playlists:** YouTube playlist links (`list=…`, `link::youtube_playlist`) are read with
+  one `yt-dlp --flat-playlist --dump-single-json` run (`Cache::list_playlist`, at most
+  500 entries), the only run that may load `youtube:tab` (`fetch::PLAYLIST_EXTRACTORS`).
+  Each entry becomes an ordinary track: its link is rebuilt from the 11-character video
+  id, and title and duration come from the listing; unavailable, live and too-long entries
+  are skipped. Every peer's download still checks the id and the duration, so a listing
+  can't claim more than a single `add` could. Mixes and radios (`RD…`, generated and
+  nearly endless) and personal lists (`LL`, `LM`, `WL`) are refused. A link to a video
+  *in* a playlist queues that video and offers the tracks after it (`!yes` / `!no`). The
+  tracks reach the leader as ordinary `add`s, paced by `Peer::add_many` (below).
 - **yt-dlp:** `--ignore-config --no-exec`, run inside the cache dir (a `yt-dlp.conf` in the
   working directory could otherwise `--exec` anything). Only the extractors of those sites
   run (`--use-extractors youtube,youtube:search,soundcloud,bandcamp`, `fetch::EXTRACTORS`):
@@ -148,6 +159,14 @@ Every peer downloads and plays what any member queues, so downloads are locked d
   a pipe with a random 128-bit name on Windows. IPC lines over 64 KiB are skipped.
 - **Display:** every log line is sanitized as it is added, so `--plain` output (which
   prints raw text) can't carry terminal escapes from titles, chat or yt-dlp's errors.
+
+**Queuing a playlist** (`Peer::add_many`): the leader takes about one request per second
+(after a burst of 5), so `Peer` keeps a mirror of that budget and sends the pending tracks
+as it refills, always leaving 2 requests (`RESERVED_REQUESTS`) for the user's own `skip`
+or `pause`; every request goes through `Peer::request` to keep the mirror right. Once the
+queue is full (`MAX_UPCOMING`), the rest is dropped and the user told how many
+(`PeerEffect::QueueFull`). No protocol change: a 32-track playlist takes about half a
+minute to arrive whole, and someone else's `add` meanwhile lands in between.
 
 A failed download is retried after 2 s, 5 s and 15 s (`DOWNLOAD_RETRY_DELAYS_MS`), then given
 up. While a track waits for a retry, later tracks keep downloading. A track that leaves the
@@ -195,7 +214,7 @@ offset, latency, download time (and scripted failures), playback rate and audio 
 latency, all in one simulated time. Scenarios in `tests/room_sync.rs` cover skewed clocks,
 late join, drift, pause/resume, skip, track end, slow downloaders, output latency
 compensation, download retries and prefetching, readiness and the host flag, chat floods,
-kicks and the room's track length limit. They run in milliseconds.
+queuing playlists under the request rate limit, kicks and the room's track length limit. They run in milliseconds.
 
 Adapters have real-tool tests: `crabwave-mpv` drives a headless mpv against a generated
 WAV (skipped if mpv is missing); `crabwave-fetch` has a network test behind `#[ignore]`
