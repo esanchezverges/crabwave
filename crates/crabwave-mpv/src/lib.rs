@@ -22,7 +22,8 @@ use tokio::io::{
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default for [`Mpv::set_reply_timeout`].
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest IPC line read from mpv; longer ones are skipped. Replies and events used here
 /// are tiny, so this only bounds memory.
 const MAX_IPC_LINE: usize = 64 * 1024;
@@ -38,11 +39,32 @@ pub enum MpvEvent {
     Other(String),
 }
 
+/// mpv took longer than the reply timeout to answer a command. It is usually busy rather
+/// than gone (e.g. its main thread is waiting for an audio device to wake up after a long
+/// pause), so callers can keep going: the command was sent and mpv will still run it. A dead
+/// mpv shows up as a closed IPC connection and an ended event channel instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeout;
+
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("mpv did not reply in time")
+    }
+}
+
+impl std::error::Error for Timeout {}
+
+/// Whether `error` (from any [`Mpv`] method) is a [`Timeout`].
+pub fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<Timeout>())
+}
+
 pub struct Mpv {
     child: Child,
     writer: Mutex<WriteHalf<ipc::Stream>>,
     pending: Pending,
     next_id: AtomicU64,
+    reply_timeout: Duration,
 }
 
 impl Mpv {
@@ -82,8 +104,19 @@ impl Mpv {
             writer: Mutex::new(write),
             pending,
             next_id: AtomicU64::new(1),
+            reply_timeout: REPLY_TIMEOUT,
         };
         Ok((mpv, events_rx))
+    }
+
+    /// How long to wait for each reply before failing with [`Timeout`].
+    pub fn set_reply_timeout(&mut self, timeout: Duration) {
+        self.reply_timeout = timeout;
+    }
+
+    /// The mpv process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     /// Sends a raw IPC command, e.g. `json!(["get_property", "volume"])`, and returns its `data`.
@@ -106,10 +139,12 @@ impl Mpv {
             .await
             .context("mpv IPC write failed")?;
 
-        let reply = tokio::time::timeout(REPLY_TIMEOUT, rx)
-            .await
-            .context("mpv did not reply in time")?
-            .map_err(|_| anyhow!("mpv closed the IPC connection"))?;
+        let Ok(reply) = tokio::time::timeout(self.reply_timeout, rx).await else {
+            // Nobody waits for this reply any more: drop it when (if) it arrives.
+            self.pending.lock().unwrap().remove(&id);
+            return Err(Timeout.into());
+        };
+        let reply = reply.map_err(|_| anyhow!("mpv closed the IPC connection"))?;
         Ok(match reply.get("error").and_then(Value::as_str) {
             Some("success") => Ok(reply.get("data").cloned().unwrap_or(Value::Null)),
             other => Err(other.unwrap_or("malformed reply").to_owned()),

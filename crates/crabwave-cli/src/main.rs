@@ -226,14 +226,30 @@ async fn play(query: &str) -> Result<()> {
                         None
                     }
                 };
-                if let Some(cmd) = cmd {
-                    mpv.apply(cmd, |id| cache.find(id)).await?;
+                // A slow mpv (e.g. an audio device waking up) is not fatal: it still runs
+                // the command once it catches up.
+                let report = |e: anyhow::Error| {
+                    if crabwave_mpv::is_timeout(&e) {
+                        eprintln!("mpv is not responding (audio device waking up?), try again");
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                };
+                if let Some(cmd) = cmd
+                    && let Err(e) = mpv.apply(cmd, |id| cache.find(id)).await
+                {
+                    report(e)?;
                 }
                 // Give mpv a moment to apply a seek before reporting.
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(pos) = mpv.position_ms().await? {
-                    let state = if paused { "paused" } else { "playing" };
-                    println!("{state} {} / {length}", clock(pos));
+                match mpv.position_ms().await {
+                    Ok(Some(pos)) => {
+                        let state = if paused { "paused" } else { "playing" };
+                        println!("{state} {} / {length}", clock(pos));
+                    }
+                    Ok(None) => {}
+                    Err(e) => report(e)?,
                 }
             }
         }

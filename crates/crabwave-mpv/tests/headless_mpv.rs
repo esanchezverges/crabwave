@@ -196,3 +196,46 @@ async fn ipc_uses_no_socket_file() -> Result<()> {
     mpv.quit().await;
     Ok(())
 }
+
+/// An mpv that stops answering for a while (e.g. its main thread waits for an audio device
+/// to wake up after a long pause) fails commands with `Timeout`, not a dead connection, and
+/// is usable again once it catches up, without mixing up late replies.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_mpv_times_out_then_recovers() -> Result<()> {
+    if !have_mpv() {
+        return Ok(());
+    }
+    let dir = scratch_dir("stall");
+    let wav = dir.join("tone.wav");
+    write_wav(&wav, 10)?;
+
+    let (mut mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
+    mpv.set_reply_timeout(Duration::from_millis(300));
+    mpv.load(&wav, 3_000, true).await?;
+    assert_near(wait_for_position(&mpv).await?, 3_000, 30);
+
+    let pid = mpv.pid().expect("mpv runs").to_string();
+    let signal = |sig: &str| {
+        let status = std::process::Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .expect("kill runs");
+        assert!(status.success());
+    };
+    signal("-STOP");
+    let err = mpv.position_ms().await.unwrap_err();
+    assert!(crabwave_mpv::is_timeout(&err), "{err:#}");
+    let err = mpv.seek(5_000).await.unwrap_err();
+    assert!(crabwave_mpv::is_timeout(&err), "{err:#}");
+    signal("-CONT");
+
+    // The seek sent during the stall still happens, and each reply reaches its own request.
+    sleep(Duration::from_millis(200)).await;
+    assert_near(mpv.position_ms().await?.unwrap(), 5_000, 250);
+    assert_eq!(mpv.volume().await?, 100.0);
+
+    mpv.quit().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
