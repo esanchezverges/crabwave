@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crabwave_core::leader::MAX_CHAT_LEN;
+use crabwave_core::link;
 use crabwave_core::peer::{DownloadStatus, Peer, PeerEffect, retry_delay};
 use crabwave_core::protocol::{Message, PeerId, QueueState, TrackId, TrackRef, sanitize_display};
-use crabwave_fetch::{Cache, MAX_CACHE_BYTES};
+use crabwave_fetch::{Cache, MAX_CACHE_BYTES, Playlist};
 use crabwave_mpv::{Mpv, MpvEvent};
 use crabwave_net::Link;
 use crossterm::event::{self, Event, KeyEvent};
@@ -49,6 +50,12 @@ enum Done {
     Resolved {
         query: String,
         result: Result<TrackRef>,
+    },
+    /// A playlist was read. `video`: the link named a video in it, which is queued on its
+    /// own; the rest of the playlist is offered (`!yes`).
+    Listed {
+        video: Option<TrackId>,
+        result: Result<Playlist>,
     },
     Downloaded {
         track: TrackRef,
@@ -129,6 +136,8 @@ async fn session(
     peer.set_output_latency(app.offset_ms);
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    // The rest of a playlist a queued video came from, waiting for `!yes`.
+    let mut offer: Option<Vec<TrackRef>> = None;
     // The running download (one at a time): aborting it kills yt-dlp's process tree.
     let mut download: Option<(TrackId, AbortHandle)> = None;
     let mut stall = Stall::default();
@@ -146,6 +155,7 @@ async fn session(
         let effects = tokio::select! {
             _ = &mut ctrl_c => return Ok(()),
             event = user.recv() => {
+                let mut effects_now: Vec<PeerEffect> = Vec::new();
                 let line = match event {
                     None | Some(UserEvent::Line(None)) => return Ok(()),
                     Some(UserEvent::Line(Some(line))) => line,
@@ -161,8 +171,23 @@ async fn session(
                     Input::Empty => None,
                     Input::Chat(text) => Some(Message::Chat { from: link.me.clone(), text }),
                     Input::Add(query) => {
-                        // Refused links are reported at once; `resolve` checks again.
-                        if let Err(why) = crabwave_fetch::search_target(&query) {
+                        let playlist = link::youtube_playlist(query.trim());
+                        let video = link::single_track(query.trim())
+                            .and(playlist.as_ref())
+                            .and_then(|_| video_id(query.trim()));
+                        if playlist.is_some() {
+                            let (cache, done) = (cache.clone(), done_tx.clone());
+                            let max_ms = peer.queue().max_track_ms;
+                            let (url, video) = (query.clone(), video.clone());
+                            tokio::spawn(async move {
+                                let result = cache.list_playlist(&url, max_ms).await;
+                                let _ = done.send(Done::Listed { video, result });
+                            });
+                        }
+                        if playlist.is_some() && video.is_none() {
+                            app.info("* reading the playlist…");
+                        } else if let Err(why) = crabwave_fetch::search_target(&query) {
+                            // Refused links are reported at once; `resolve` checks again.
                             app.error(format!("* {why}. Or type search terms."));
                         } else {
                             app.info(format!("* searching for {query:?}…"));
@@ -172,6 +197,22 @@ async fn session(
                                 let result = cache.resolve(&query, max_ms).await;
                                 let _ = done.send(Done::Resolved { query, result });
                             });
+                        }
+                        None
+                    }
+                    Input::Yes => {
+                        match offer.take() {
+                            Some(tracks) => {
+                                app.info(format!("* queuing {} more tracks", tracks.len()));
+                                effects_now.extend(peer.add_many(tracks, now()));
+                            }
+                            None => app.error("* nothing to say yes to"),
+                        }
+                        None
+                    }
+                    Input::No => {
+                        if offer.take().is_some() {
+                            app.info("* ok, just that one");
                         }
                         None
                     }
@@ -242,7 +283,10 @@ async fn session(
                         None
                     }
                 };
-                request.map(PeerEffect::ToLeader).into_iter().collect()
+                if let Some(msg) = request {
+                    effects_now.extend(peer.request(msg, now()));
+                }
+                effects_now
             }
             msg = link.rx.recv() => match msg {
                 None => bail!("disconnected from the room"),
@@ -269,8 +313,44 @@ async fn session(
             },
             Some(done) = done_rx.recv() => match done {
                 Done::Resolved { result: Ok(track), .. } => {
-                    vec![PeerEffect::ToLeader(Message::Add { track })]
+                    peer.request(Message::Add { track }, now())
                 }
+                Done::Listed { video: None, result: Ok(playlist) } => {
+                    if playlist.tracks.is_empty() {
+                        app.error(format!(
+                            "* nothing to queue in {:?}{}",
+                            playlist.title,
+                            skipped(playlist.skipped)
+                        ));
+                        vec![]
+                    } else {
+                        app.info(format!(
+                            "* queuing {} tracks from {:?}{}",
+                            playlist.tracks.len(),
+                            playlist.title,
+                            skipped(playlist.skipped)
+                        ));
+                        peer.add_many(playlist.tracks, now())
+                    }
+                }
+                Done::Listed { video: Some(video), result: Ok(playlist) } => {
+                    let rest = playlist.after(&video);
+                    if !rest.is_empty() {
+                        app.info(format!(
+                            "* that video is from the playlist {:?}: !yes queues its next {} tracks too, !no doesn't",
+                            playlist.title,
+                            rest.len()
+                        ));
+                        offer = Some(rest);
+                    }
+                    vec![]
+                }
+                Done::Listed { video: None, result: Err(e) } => {
+                    app.error(format!("* could not read the playlist: {e:#}"));
+                    vec![]
+                }
+                // The video itself is queued anyway: no need to bother the user.
+                Done::Listed { video: Some(_), result: Err(_) } => vec![],
                 Done::Resolved { query, result: Err(e) } => {
                     app.error(format!("* could not find {query:?}: {e:#}"));
                     vec![]
@@ -357,8 +437,26 @@ async fn session(
                 }
                 PeerEffect::Chat { from, text } => app.chat(&from, &text),
                 PeerEffect::Warning(text) => app.error(format!("* {text}")),
+                PeerEffect::QueueFull { dropped } => app.error(format!(
+                    "* the queue is full: {dropped} tracks from the playlist were left out"
+                )),
             }
         }
+    }
+}
+
+/// The video a YouTube link names, as a track id.
+fn video_id(url: &str) -> Option<TrackId> {
+    let plain = link::single_track(url)?;
+    let id = plain.strip_prefix("https://www.youtube.com/watch?v=")?;
+    Some(TrackId(format!("youtube:{id}")))
+}
+
+/// ` (3 skipped: unavailable, live or too long)`, or nothing.
+fn skipped(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        n => format!(" ({n} skipped: unavailable, live or too long)"),
     }
 }
 

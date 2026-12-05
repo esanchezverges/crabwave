@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::leader::{Bucket, REQUEST_BURST, REQUEST_INTERVAL_MS};
 use crate::player::PlayerCmd;
 use crate::protocol::{
     LocalMs, MAX_TRACK_MS, MAX_UPCOMING, MIN_ROOM_MAX_TRACK_MS, Message, PeerId, QueueState,
@@ -36,6 +37,9 @@ pub const MAX_OUTPUT_LATENCY_MS: i64 = 1_000;
 /// After a failed download, wait this long before each retry. One entry per retry: after
 /// the last one fails, the peer gives up on that track.
 pub const DOWNLOAD_RETRY_DELAYS_MS: [i64; 3] = [2_000, 5_000, 15_000];
+/// Requests the leader's rate limit always has room for when [`Peer::add_many`] trickles a
+/// playlist in, so the user's own `skip` or `pause` still goes through meanwhile.
+pub const RESERVED_REQUESTS: i64 = 2;
 
 /// How long to wait before trying a download again after `failures` failed attempts
 /// (1 = the first attempt failed). `None`: give up.
@@ -78,6 +82,11 @@ pub enum PeerEffect {
     Player(PlayerCmd),
     /// Something to tell the user (fixed text, rate-limited by `Peer`).
     Warning(&'static str),
+    /// The queue filled up before every track from [`Peer::add_many`] was sent: these many
+    /// were dropped.
+    QueueFull {
+        dropped: usize,
+    },
     /// A chat line to show in the UI.
     Chat {
         from: PeerId,
@@ -117,6 +126,11 @@ pub struct Peer {
     output_latency_ms: i64,
     /// The latency changed: re-seek on the next report even if within the drift threshold.
     resync: bool,
+    /// Tracks from [`Peer::add_many`] not sent to the leader yet, in order.
+    pending_adds: VecDeque<TrackRef>,
+    /// A mirror of the leader's rate limit on this peer's requests (`add`, `skip`, `pause`,
+    /// `resume`), so pending adds go out only as fast as the leader takes them.
+    requests: Bucket,
 }
 
 impl Peer {
@@ -137,7 +151,53 @@ impl Peer {
             warned_invalid_queue_at: None,
             output_latency_ms: 0,
             resync: false,
+            pending_adds: VecDeque::new(),
+            requests: Bucket::new(REQUEST_BURST, REQUEST_INTERVAL_MS, now),
         }
+    }
+
+    /// Sends a message the user asked for to the leader. Use it for every request
+    /// (`add`, `skip`, `pause`, `resume`), so [`Peer::add_many`] knows what is left of the
+    /// leader's rate limit.
+    pub fn request(&mut self, msg: Message, now: LocalMs) -> Vec<PeerEffect> {
+        if matches!(
+            msg,
+            Message::Add { .. } | Message::Skip | Message::Pause | Message::Resume
+        ) {
+            self.requests.take(now);
+        }
+        vec![PeerEffect::ToLeader(msg)]
+    }
+
+    /// Queues several tracks (a playlist), in order. They are sent to the leader as fast as
+    /// its rate limit allows, keeping [`RESERVED_REQUESTS`] for the user's own requests, and
+    /// only while the queue has room: once it is full, the rest are dropped
+    /// ([`PeerEffect::QueueFull`]).
+    pub fn add_many(&mut self, tracks: Vec<TrackRef>, now: LocalMs) -> Vec<PeerEffect> {
+        self.pending_adds.extend(tracks);
+        self.send_pending_adds(now)
+    }
+
+    /// Tracks from [`Peer::add_many`] still waiting to be sent.
+    pub fn pending_adds(&self) -> usize {
+        self.pending_adds.len()
+    }
+
+    fn send_pending_adds(&mut self, now: LocalMs) -> Vec<PeerEffect> {
+        let mut out = Vec::new();
+        while !self.pending_adds.is_empty() && self.requests.has(RESERVED_REQUESTS + 1, now) {
+            if self.queue.upcoming.len() >= MAX_UPCOMING {
+                let dropped = std::mem::take(&mut self.pending_adds).len();
+                out.push(PeerEffect::QueueFull { dropped });
+                break;
+            }
+            let Some(track) = self.pending_adds.pop_front() else {
+                break;
+            };
+            self.requests.take(now);
+            out.push(PeerEffect::ToLeader(Message::Add { track }));
+        }
+        out
     }
 
     pub fn output_latency(&self) -> i64 {
@@ -293,6 +353,7 @@ impl Peer {
 
     pub fn tick(&mut self, now: LocalMs, observed_position: Option<i64>) -> Vec<PeerEffect> {
         let mut out: Vec<PeerEffect> = self.next_download(now).into_iter().collect();
+        out.extend(self.send_pending_adds(now));
         if now >= self.next_ping_at {
             out.push(PeerEffect::ToLeader(Message::Ping { sent_at: now }));
             if self.pings.len() == PINGS_IN_FLIGHT {

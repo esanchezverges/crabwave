@@ -83,6 +83,31 @@ pub fn single_track(url: &str) -> Option<String> {
     is_video_id.then(|| format!("https://www.youtube.com/watch?v={id}"))
 }
 
+/// The YouTube playlist an allowed link names (`list=<id>`, on `playlist`, `watch` or
+/// `youtu.be` links), as `https://www.youtube.com/playlist?list=<id>`. `None` for other
+/// links, and for lists that aren't a fixed list of videos one can share: mixes and radios
+/// (`RD…`, generated per listener and nearly endless), and the signed-in user's own
+/// liked videos, liked music and watch later (`LL`, `LM`, `WL`).
+pub fn youtube_playlist(url: &str) -> Option<String> {
+    let host = host(url)?;
+    if !host_allowed(host.clone())
+        || !(host == "youtu.be" || YOUTUBE_HOSTS.contains(&host.as_str()))
+    {
+        return None;
+    }
+    let rest = &url["https://".len() + host.len()..];
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (_, query) = rest.split_once('?')?;
+    let list = query.split('&').find_map(|p| p.strip_prefix("list="))?;
+    let is_list_id = (2..=64).contains(&list.len())
+        && list
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let personal = ["LL", "LM", "WL"].contains(&list);
+    (is_list_id && !personal && !list.starts_with("RD"))
+        .then(|| format!("https://www.youtube.com/playlist?list={list}"))
+}
+
 /// The host of a strictly well-formed `https://` URL, lowercased; `None` if it is anything
 /// else.
 fn host(url: &str) -> Option<String> {
@@ -173,6 +198,49 @@ mod tests {
         // Other sites: unchanged.
         let sc = "https://soundcloud.com/artist/track?in=artist/sets/x";
         assert_eq!(single_track(sc).as_deref(), Some(sc));
+    }
+
+    #[test]
+    fn youtube_playlists_are_recognized() {
+        let pl = |id: &str| Some(format!("https://www.youtube.com/playlist?list={id}"));
+        for (url, list) in [
+            (
+                "https://www.youtube.com/playlist?list=PLabc-_123",
+                "PLabc-_123",
+            ),
+            (
+                "https://music.youtube.com/playlist?list=OLAK5uy_x",
+                "OLAK5uy_x",
+            ),
+            ("https://m.youtube.com/playlist?si=1&list=PLx#top", "PLx"),
+            (
+                "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLx&index=3",
+                "PLx",
+            ),
+            ("https://youtu.be/jNQXAC9IVRw?list=PLx&si=Xyz123", "PLx"),
+        ] {
+            assert_eq!(youtube_playlist(url), pl(list), "{url}");
+        }
+        for url in [
+            // Mixes and radios, personal lists.
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw&index=3",
+            "https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RDAMVMx",
+            "https://www.youtube.com/playlist?list=LL",
+            "https://www.youtube.com/playlist?list=WL",
+            "https://music.youtube.com/playlist?list=LM",
+            // No list, or a malformed one.
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            "https://www.youtube.com/playlist?list=",
+            "https://www.youtube.com/playlist?list=P",
+            "https://www.youtube.com/playlist?list=PL%41",
+            "https://www.youtube.com/playlist#list=PLx",
+            // Other sites.
+            "https://soundcloud.com/a/sets/b?list=PLx",
+            "https://example.com/playlist?list=PLx",
+            "http://www.youtube.com/playlist?list=PLx",
+        ] {
+            assert_eq!(youtube_playlist(url), None, "{url}");
+        }
     }
 
     #[test]
