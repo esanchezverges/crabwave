@@ -131,6 +131,7 @@ async fn session(
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     // The running download (one at a time): aborting it kills yt-dlp's process tree.
     let mut download: Option<(TrackId, AbortHandle)> = None;
+    let mut stall = Stall::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // In raw mode Ctrl-C arrives as a key instead; this covers `--plain`.
@@ -297,14 +298,23 @@ async fn session(
                     effects
                 }
             },
-            _ = tick.tick() => {
-                let position = mpv.position_ms().await?;
-                // The room's clock, not mpv's report: that one jumps back and forth around
-                // every drift correction.
-                app.set_position(peer.room_position(now()));
-                app.set_connections(link.connections());
-                peer.tick(now(), position)
-            }
+            _ = tick.tick() => match mpv.position_ms().await {
+                Ok(position) => {
+                    stall.recovered(app);
+                    // The room's clock, not mpv's report: that one jumps back and forth
+                    // around every drift correction.
+                    app.set_position(peer.room_position(now()));
+                    app.set_connections(link.connections());
+                    peer.tick(now(), position)
+                }
+                // Busy, not gone: skip this tick and ask again on the next one. Steering
+                // resumes (and corrects any drift) once mpv answers.
+                Err(e) if crabwave_mpv::is_timeout(&e) => {
+                    stall.stalled(app);
+                    vec![]
+                }
+                Err(e) => return Err(e),
+            },
             event = mpv_events.recv() => match event {
                 None => bail!("mpv exited"),
                 Some(MpvEvent::EndFile { reason }) if reason == "error" => {
@@ -338,13 +348,34 @@ async fn session(
                     }
                 }
                 PeerEffect::Player(cmd) => {
-                    if let Err(e) = mpv.apply(cmd, |id: &TrackId| cache.find(id)).await {
-                        app.error(format!("* player: {e:#}"));
+                    match mpv.apply(cmd, |id: &TrackId| cache.find(id)).await {
+                        Ok(()) => {}
+                        // Sent: mpv runs it once it catches up.
+                        Err(e) if crabwave_mpv::is_timeout(&e) => stall.stalled(app),
+                        Err(e) => app.error(format!("* player: {e:#}")),
                     }
                 }
                 PeerEffect::Chat { from, text } => app.chat(&from, &text),
                 PeerEffect::Warning(text) => app.error(format!("* {text}")),
             }
+        }
+    }
+}
+
+/// Whether mpv has stopped answering in time, so a stall is reported once, not per command.
+#[derive(Default)]
+struct Stall(bool);
+
+impl Stall {
+    fn stalled(&mut self, app: &mut App) {
+        if !std::mem::replace(&mut self.0, true) {
+            app.error("* mpv is not responding (audio device waking up?), waiting for it");
+        }
+    }
+
+    fn recovered(&mut self, app: &mut App) {
+        if std::mem::take(&mut self.0) {
+            app.error("* mpv is responding again");
         }
     }
 }
