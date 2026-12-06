@@ -908,3 +908,82 @@ fn the_shown_position_only_moves_forward_while_the_player_is_corrected() {
     );
     assert!(sim.seeks("fast") >= 2);
 }
+
+/// Seeks `name` makes over `ms` of steady playback.
+fn seeks_during(sim: &mut Sim, name: &str, ms: i64) -> usize {
+    let before = sim.seeks(name);
+    sim.run_for(ms);
+    sim.seeks(name) - before
+}
+
+#[test]
+fn a_player_that_reports_behind_while_playing_is_not_seeked_every_second() {
+    // Like mpv on a slow output (Bluetooth): after each seek it reports the target, then
+    // drops back by its latency and stays there. Above the drift threshold, that re-seeked
+    // every second forever, heard as stutter.
+    let lagging = PeerSpec {
+        playing_report_lag_ms: 300,
+        ..Default::default()
+    };
+    let mut sim = Sim::new("host", lagging);
+    sim.join("ana", PeerSpec::default());
+    sim.run_for(2_000);
+    add(&mut sim, "host", "song", 300_000);
+    sim.run_for(10_000);
+    assert_eq!(sim.peer("host").report_lag(), -300);
+
+    assert_eq!(seeks_during(&mut sim, "host", 60_000), 0, "kept re-seeking");
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+
+    // Learned once, for the next tracks too.
+    sim.send("host", Message::Skip);
+    sim.run_for(2_000);
+    let worst = sim.run_tracking_spread(10_000);
+    assert!(worst <= 20, "worst spread {worst}");
+    assert_eq!(seeks_during(&mut sim, "host", 30_000), 0);
+}
+
+#[test]
+fn a_player_whose_reports_swing_is_not_seeked() {
+    // mpv's position on a real output steps as its buffer refills: single reports can be
+    // 300 ms low even though the music is on time.
+    let jittery = PeerSpec {
+        report_jitter_ms: 300,
+        ..Default::default()
+    };
+    let mut sim = Sim::new("host", jittery);
+    sim.join("ana", jittery);
+    sim.run_for(2_000);
+    add(&mut sim, "host", "song", 300_000);
+    sim.run_for(5_000);
+
+    assert_eq!(seeks_during(&mut sim, "host", 60_000), 0);
+    assert_eq!(seeks_during(&mut sim, "ana", 60_000), 0);
+    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+}
+
+#[test]
+fn a_player_that_reports_behind_is_still_drift_corrected() {
+    let mut sim = Sim::new("host", PeerSpec::default());
+    sim.join(
+        "fast",
+        PeerSpec {
+            latency_ms: 30,
+            playback_rate: 1.02,
+            playing_report_lag_ms: 300,
+            report_jitter_ms: 100,
+            ..Default::default()
+        },
+    );
+    sim.run_for(2_000);
+    add(&mut sim, "host", "song", 300_000);
+    sim.run_for(10_000);
+
+    // 2% fast: off by the threshold every ~12 s. The lag learned after a seek also holds
+    // the ~20 ms drifted during the cooldown (2% of 1 s): real players drift far slower.
+    let seeks = sim.seeks("fast");
+    let worst = sim.run_tracking_spread(60_000);
+    assert!(worst <= DRIFT_THRESHOLD_MS + 40, "worst spread {worst}");
+    assert!(sim.seeks("fast") - seeks >= 3, "not corrected");
+    assert!(sim.seeks("fast") - seeks <= 6, "seeked too often");
+}
