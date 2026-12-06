@@ -35,6 +35,12 @@ pub struct PeerSpec {
     /// While paused, the player reports this much less than where it is, like mpv on a
     /// real output (it subtracts its audio buffer: ~110 ms on PulseAudio).
     pub paused_report_lag_ms: i64,
+    /// While playing, the player reports this much less than where it is, like mpv on a
+    /// real output: it reports what is being heard, so a seek lands here again.
+    pub playing_report_lag_ms: i64,
+    /// While playing, reports also swing between 0 and this much low (a sawtooth with a
+    /// 200 ms period), like mpv's position stepping as its audio buffer refills.
+    pub report_jitter_ms: i64,
 }
 
 impl Default for PeerSpec {
@@ -47,9 +53,31 @@ impl Default for PeerSpec {
             output_latency_ms: 0,
             bandwidth: None,
             paused_report_lag_ms: 0,
+            playing_report_lag_ms: 0,
+            report_jitter_ms: 0,
         }
     }
 }
+
+/// How a fake player's reports differ from where it really is.
+#[derive(Debug, Clone, Copy)]
+struct ReportLag {
+    paused: i64,
+    playing: i64,
+    jitter: i64,
+}
+
+impl From<&PeerSpec> for ReportLag {
+    fn from(spec: &PeerSpec) -> Self {
+        Self {
+            paused: spec.paused_report_lag_ms,
+            playing: spec.playing_report_lag_ms,
+            jitter: spec.report_jitter_ms,
+        }
+    }
+}
+
+const JITTER_PERIOD_MS: i64 = 200;
 
 pub fn track(id: &str, duration_ms: i64) -> TrackRef {
     TrackRef {
@@ -67,27 +95,29 @@ struct FakePlayer {
     base_t: i64,
     paused: bool,
     rate: f64,
-    paused_report_lag: i64,
+    report_lag: ReportLag,
 }
 
 impl FakePlayer {
-    fn new(rate: f64, paused_report_lag: i64) -> Self {
+    fn new(rate: f64, report_lag: ReportLag) -> Self {
         Self {
             loaded: None,
             base_pos: 0.0,
             base_t: 0,
             paused: false,
             rate,
-            paused_report_lag,
+            report_lag,
         }
     }
 
-    /// What the player tells the peer (see [`PeerSpec::paused_report_lag_ms`]).
+    /// What the player tells the peer (see [`PeerSpec::paused_report_lag_ms`] and the
+    /// fields after it).
     fn reported(&self, t: i64) -> Option<i64> {
+        let r = self.report_lag;
         let lag = if self.paused {
-            self.paused_report_lag
+            r.paused
         } else {
-            0
+            r.playing + r.jitter * (t % JITTER_PERIOD_MS) / JITTER_PERIOD_MS
         };
         Some(self.position(t)? - lag)
     }
@@ -155,7 +185,7 @@ impl SimPeer {
         Self {
             spec,
             peer: Peer::new(now),
-            player: FakePlayer::new(spec.playback_rate, spec.paused_report_lag_ms),
+            player: FakePlayer::new(spec.playback_rate, ReportLag::from(&spec)),
             seeks: 0,
             fail_plan: HashMap::new(),
             attempts: HashMap::new(),
