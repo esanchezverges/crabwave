@@ -45,7 +45,18 @@ async fn resolves_and_downloads_a_real_track() -> anyhow::Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("not playlists"), "{err:#}");
+    assert!(format!("{err:#}").contains("not channels"), "{err:#}");
+    // `resolve` takes single tracks; playlists are listed, without downloading anything.
+    let playlist = cache
+        .list_playlist(
+            "https://www.youtube.com/playlist?list=PLbpi6ZahtOH6Ar_3GPy3workWXwwStAsS",
+            DEFAULT_ROOM_MAX_TRACK_MS,
+        )
+        .await?;
+    assert!(!playlist.tracks.is_empty(), "{playlist:?}");
+    for t in &playlist.tracks {
+        assert!(t.id.0.starts_with("youtube:") && t.is_acceptable(), "{t:?}");
+    }
 
     // Search terms resolve through a YouTube search.
     let found = cache

@@ -232,6 +232,8 @@ pub struct Sim {
     pub chat: Vec<(PeerId, PeerId, String)>,
     /// (peer, text)
     pub warnings: Vec<(PeerId, &'static str)>,
+    /// (peer, tracks dropped): `QueueFull` effects.
+    pub queue_full: Vec<(PeerId, usize)>,
     /// Connections being closed: (true time the last queued message arrives, peer).
     closing: Vec<(i64, PeerId)>,
     /// `Notice`s received: (receiver, text), oldest first. Kept after a peer leaves.
@@ -268,6 +270,7 @@ impl Sim {
             notices: Vec::new(),
             disconnected: Vec::new(),
             warnings: Vec::new(),
+            queue_full: Vec::new(),
             too_slow: Vec::new(),
         }
     }
@@ -301,6 +304,23 @@ impl Sim {
             dest: Dest::Leader { from },
             msg,
         });
+    }
+
+    /// `name`'s UI asks for `msg` through its `Peer` (`Peer::request`), which keeps count
+    /// of the leader's rate limit.
+    pub fn request(&mut self, name: &str, msg: Message) {
+        let peer = id(name);
+        let p = self.peers.get_mut(&peer).unwrap();
+        let fx = p.peer.request(msg, self.t + p.spec.clock_offset);
+        self.route_peer(&peer, fx);
+    }
+
+    /// `name` queues several tracks at once (a playlist): `Peer::add_many`.
+    pub fn add_many(&mut self, name: &str, tracks: Vec<TrackRef>) {
+        let peer = id(name);
+        let p = self.peers.get_mut(&peer).unwrap();
+        let fx = p.peer.add_many(tracks, self.t + p.spec.clock_offset);
+        self.route_peer(&peer, fx);
     }
 
     /// `name` sets its output latency compensation (e.g. `/offset`).
@@ -563,6 +583,7 @@ impl Sim {
                 }
                 PeerEffect::Chat { from, text } => self.chat.push((peer.clone(), from, text)),
                 PeerEffect::Warning(text) => self.warnings.push((peer.clone(), text)),
+                PeerEffect::QueueFull { dropped } => self.queue_full.push((peer.clone(), dropped)),
             }
         }
     }
