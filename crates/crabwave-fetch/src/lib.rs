@@ -23,6 +23,36 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// --list-extractors`): the sites of [`link::ALLOWED_HOSTS`], plus YouTube search for
 /// `ytsearch1:`. Never the generic extractor, which fetches any page a redirect points to.
 pub const EXTRACTORS: &str = "youtube,youtube:search,soundcloud,bandcamp";
+/// Extractors allowed to list a playlist ([`Cache::list_playlist`]), and only for that:
+/// downloads and single tracks never load them.
+pub const PLAYLIST_EXTRACTORS: &str = "youtube:tab";
+/// Most entries read from one playlist. A room's queue holds far fewer
+/// ([`crabwave_core::protocol::MAX_UPCOMING`]), but a link to a video inside a playlist
+/// continues from that video, which may be far down.
+pub const MAX_PLAYLIST_ENTRIES: usize = 500;
+
+/// The tracks of a playlist, as [`Cache::list_playlist`] reads them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Playlist {
+    /// For display, made safe for a terminal.
+    pub title: String,
+    /// The entries a room accepts, in playlist order.
+    pub tracks: Vec<TrackRef>,
+    /// Entries left out: unavailable (private, deleted), live, or longer than allowed.
+    pub skipped: usize,
+}
+
+impl Playlist {
+    /// The tracks after `track`: what a link to a video inside the playlist continues
+    /// with. If `track` isn't among them (e.g. past [`MAX_PLAYLIST_ENTRIES`]), all of
+    /// them.
+    pub fn after(&self, track: &TrackId) -> Vec<TrackRef> {
+        match self.tracks.iter().position(|t| t.id == *track) {
+            Some(i) => self.tracks[i + 1..].to_vec(),
+            None => self.tracks.to_vec(),
+        }
+    }
+}
 
 /// `--max-filesize` in MB per minute of the track: opus audio is ~1 MB/min, other formats
 /// up to ~2. Never below [`MIN_FILE_SIZE_MB`]. Not a hard cap: yt-dlp enforces it only when
@@ -373,17 +403,58 @@ impl Cache {
         }
     }
 
+    /// Reads the tracks of a YouTube playlist ([`link::youtube_playlist`]; other links are
+    /// refused) without downloading anything: one yt-dlp run, listing at most
+    /// [`MAX_PLAYLIST_ENTRIES`]. Entries a room wouldn't take (unavailable, live, longer
+    /// than `max_ms` or [`MAX_TRACK_MS`]) are counted in [`Playlist::skipped`].
+    ///
+    /// The titles and durations come from the listing, not from each video's page. That is
+    /// enough: every peer's download checks that it gets that video, with that duration.
+    pub async fn list_playlist(&self, url: &str, max_ms: i64) -> Result<Playlist> {
+        let Some(target) = link::youtube_playlist(url.trim()) else {
+            bail!("not a YouTube playlist link");
+        };
+        let out = self
+            .yt_dlp_with(PLAYLIST_EXTRACTORS)
+            .args([
+                "--flat-playlist",
+                "--dump-single-json",
+                "--no-warnings",
+                "--playlist-items",
+                &format!("1:{MAX_PLAYLIST_ENTRIES}"),
+                "--",
+            ])
+            .arg(&target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("could not run yt-dlp (run `crabwave doctor`)")?;
+        if !out.status.success() {
+            bail!(
+                "yt-dlp could not read the playlist: {}",
+                safe_text(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        parse_playlist(&String::from_utf8_lossy(&out.stdout), max_ms)
+    }
+
     /// yt-dlp, locked down: no config files (a `yt-dlp.conf` in the working directory
     /// would be loaded, and could `--exec` anything), no `--exec`, only the [`EXTRACTORS`]
     /// of allowed sites, running in the cache dir. Killed if dropped.
     fn yt_dlp(&self) -> Command {
+        self.yt_dlp_with(EXTRACTORS)
+    }
+
+    /// [`Cache::yt_dlp`] with other `extractors`.
+    fn yt_dlp_with(&self, extractors: &str) -> Command {
         let mut command = Command::new(self.program.clone().unwrap_or_else(program));
         command
             .args([
                 "--ignore-config",
                 "--no-exec",
                 "--use-extractors",
-                EXTRACTORS,
+                extractors,
             ])
             .current_dir(&self.dir)
             .stdin(Stdio::null())
@@ -471,7 +542,9 @@ pub fn search_target(query: &str) -> Result<String> {
     let query = query.trim();
     if link::is_allowed(query) {
         return link::single_track(query).with_context(|| {
-            "only single tracks can be queued, not playlists or channels".to_string()
+            "only single tracks and YouTube playlists can be queued, not channels, mixes or \
+             personal lists"
+                .to_string()
         });
     }
     if query.contains("://") || query.starts_with("www.") {
@@ -742,9 +815,104 @@ pub fn parse_info(json: &str) -> Result<TrackRef> {
     })
 }
 
+/// Parses `yt-dlp --flat-playlist --dump-single-json` output for a YouTube playlist.
+pub fn parse_playlist(json: &str, max_ms: i64) -> Result<Playlist> {
+    #[derive(Deserialize)]
+    struct Info {
+        title: Option<String>,
+        #[serde(default)]
+        entries: Vec<Option<Entry>>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        id: Option<String>,
+        title: Option<String>,
+        duration: Option<f64>,
+        live_status: Option<String>,
+    }
+    let info: Info = serde_json::from_str(json.trim()).context("unexpected yt-dlp output")?;
+    let max_ms = max_ms.min(MAX_TRACK_MS);
+    let mut skipped = 0;
+    let mut tracks = Vec::new();
+    for entry in info.entries {
+        let track = entry.and_then(|e| {
+            let id = e.id?;
+            // Rebuilt from the id: only an 11-character video id makes a link.
+            let url = link::single_track(&format!("https://www.youtube.com/watch?v={id}"))?;
+            let live = matches!(
+                e.live_status.as_deref(),
+                Some("is_live" | "is_upcoming" | "post_live")
+            );
+            let duration_ms = e.duration.map(|s| (s * 1000.0).round() as i64)?;
+            let track = TrackRef {
+                id: TrackId(format!("youtube:{id}")),
+                url,
+                title: e.title.unwrap_or_else(|| id.clone()),
+                duration_ms: Some(duration_ms),
+            };
+            (!live && duration_ms > 0 && duration_ms <= max_ms && track.is_acceptable())
+                .then_some(track)
+        });
+        match track {
+            Some(track) => tracks.push(track),
+            None => skipped += 1,
+        }
+    }
+    let title = safe_text(info.title.as_deref().unwrap_or("playlist"));
+    Ok(Playlist {
+        title,
+        tracks,
+        skipped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_flat_playlist_and_skips_what_a_room_refuses() {
+        let json = r#"{"_type": "playlist", "id": "PLx", "title": "Mix\u001b[31m 2026",
+            "entries": [
+              {"_type": "url", "ie_key": "Youtube", "id": "jNQXAC9IVRw", "title": "Zoo", "duration": 19, "live_status": null},
+              {"_type": "url", "ie_key": "Youtube", "id": "dQw4w9WgXcQ", "title": "Song", "duration": 213.4},
+              {"_type": "url", "ie_key": "Youtube", "id": "aaaaaaaaaaa", "title": "[Private video]", "duration": null},
+              {"_type": "url", "ie_key": "Youtube", "id": "bbbbbbbbbbb", "title": "Radio", "duration": null, "live_status": "is_live"},
+              {"_type": "url", "ie_key": "Youtube", "id": "ccccccccccc", "title": "Long", "duration": 7200},
+              {"_type": "url", "ie_key": "Youtube", "id": "../../x", "title": "Odd", "duration": 10},
+              null
+            ]}"#;
+        let playlist = parse_playlist(json, 60 * 60 * 1000).unwrap();
+        assert_eq!(playlist.title, "Mix[31m 2026");
+        assert_eq!(playlist.skipped, 5);
+        assert_eq!(
+            playlist.tracks,
+            [
+                TrackRef {
+                    id: TrackId("youtube:jNQXAC9IVRw".into()),
+                    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
+                    title: "Zoo".into(),
+                    duration_ms: Some(19_000),
+                },
+                TrackRef {
+                    id: TrackId("youtube:dQw4w9WgXcQ".into()),
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    title: "Song".into(),
+                    duration_ms: Some(213_400),
+                },
+            ]
+        );
+        assert!(parse_playlist("not json", MAX_TRACK_MS).is_err());
+
+        let ids =
+            |tracks: Vec<TrackRef>| -> Vec<String> { tracks.into_iter().map(|t| t.id.0).collect() };
+        let zoo = TrackId("youtube:jNQXAC9IVRw".into());
+        let song = TrackId("youtube:dQw4w9WgXcQ".into());
+        assert_eq!(ids(playlist.after(&zoo)), ["youtube:dQw4w9WgXcQ"]);
+        assert!(playlist.after(&song).is_empty());
+        let elsewhere = TrackId("youtube:zzzzzzzzzzz".into());
+        assert_eq!(playlist.after(&elsewhere).len(), 2);
+    }
 
     #[test]
     fn parses_yt_dlp_info() {
@@ -807,7 +975,7 @@ mod tests {
             assert_eq!(ok(url), "https://www.youtube.com/watch?v=jNQXAC9IVRw");
         }
         let err = search_target("https://www.youtube.com/playlist?list=PLx").unwrap_err();
-        assert!(err.to_string().contains("not playlists"), "{err}");
+        assert!(err.to_string().contains("not channels"), "{err}");
         for refused in [
             "https://example.com/a.mp3",
             "http://youtu.be/x",
@@ -952,7 +1120,17 @@ case " $* " in *" --ignore-config "*) ;; *) [ -f yt-dlp.conf ] && touch "$(dirna
 while [ "$#" -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
 out=$(printf '%s' "$out" | sed 's/%(ext)s/webm/')
 "#;
-        std::fs::write(&script, format!("{prelude}{body}\n")).unwrap();
+        // Written by `cp`, not by this process: a test spawning a child at that moment
+        // would copy a writable fd to the script into it, and running the script while
+        // that fd is open fails (ETXTBSY).
+        let source = dir.join("yt-dlp.txt");
+        std::fs::write(&source, format!("{prelude}{body}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let cache = Cache::new(&cache_dir)
             .unwrap()
@@ -1210,6 +1388,42 @@ wait"#;
         }
         // Search terms reach yt-dlp as a search, never as a URL.
         assert!(log.contains("-- ytsearch1:anything"), "{log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn playlists_are_listed_with_their_own_extractor_only() {
+        let body = r#"echo '{"title": "P", "entries": [{"id": "jNQXAC9IVRw", "title": "Zoo", "duration": 19}]}'"#;
+        let (cache, dir) = fake_cache("playlist-list", body, short_limits());
+        let url = "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLabc&index=2";
+        let playlist = cache.list_playlist(url, MAX_TRACK_MS).await.unwrap();
+        assert_eq!(playlist.tracks.len(), 1);
+        // Mixes and other links never reach yt-dlp.
+        for url in [
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw",
+            "https://soundcloud.com/a/sets/b",
+            "ytsearch:x",
+        ] {
+            assert!(
+                cache.list_playlist(url, MAX_TRACK_MS).await.is_err(),
+                "{url}"
+            );
+        }
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains(&format!(
+                " args=--ignore-config --no-exec --use-extractors {PLAYLIST_EXTRACTORS} --flat-playlist "
+            )),
+            "{log}"
+        );
+        // Rebuilt as the plain playlist: the video and index are dropped.
+        assert!(
+            log.trim_end()
+                .ends_with(" -- https://www.youtube.com/playlist?list=PLabc"),
+            "{log}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -8,6 +8,10 @@ pub enum Input {
     Chat(String),
     /// Search terms or a URL, resolved locally before asking the leader to queue it.
     Add(String),
+    /// Queue the rest of the playlist the last `!add`ed video came from.
+    Yes,
+    /// Don't.
+    No,
     Skip,
     Pause,
     Resume,
@@ -33,7 +37,8 @@ pub enum Input {
 
 pub const HELP: &str = "\
 commands:
-  !add <url or search terms>   queue a track
+  !add <url or search terms>   queue a track, or a whole YouTube playlist
+  !yes / !no                   queue the rest of the playlist a video came from, or not
   !skip                        skip the current track
   !pause / !resume             pause or resume for everyone
   !queue                       show the queue
@@ -81,6 +86,8 @@ pub fn parse(line: &str) -> Input {
     match (name, rest) {
         ("add" | "a", "") => Input::Invalid("usage: !add <url or search terms>".into()),
         ("add" | "a", query) => Input::Add(query.to_owned()),
+        ("yes" | "y", "") => Input::Yes,
+        ("no" | "n", "") => Input::No,
         ("skip" | "s", "") => Input::Skip,
         ("pause" | "p", "") => Input::Pause,
         ("resume" | "r", "") => Input::Resume,
@@ -185,6 +192,8 @@ mod tests {
             parse("!a https://x.y/z"),
             Input::Add("https://x.y/z".into())
         );
+        assert_eq!(parse("!yes"), Input::Yes);
+        assert_eq!(parse("!n"), Input::No);
         assert_eq!(parse("!skip"), Input::Skip);
         assert_eq!(parse("!pause"), Input::Pause);
         assert_eq!(parse("!resume"), Input::Resume);
