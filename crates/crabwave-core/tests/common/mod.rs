@@ -95,6 +95,8 @@ struct FakePlayer {
     base_t: i64,
     paused: bool,
     rate: f64,
+    /// Speed set by the peer, 1.0 = normal.
+    speed: f64,
     report_lag: ReportLag,
 }
 
@@ -106,6 +108,7 @@ impl FakePlayer {
             base_t: 0,
             paused: false,
             rate,
+            speed: 1.0,
             report_lag,
         }
     }
@@ -127,7 +130,7 @@ impl FakePlayer {
         Some(if self.paused {
             self.base_pos
         } else {
-            self.base_pos + (t - self.base_t) as f64 * self.rate
+            self.base_pos + (t - self.base_t) as f64 * self.rate * self.speed
         })
     }
 
@@ -150,6 +153,7 @@ impl FakePlayer {
             }
             PlayerCmd::Seek(p) => self.base_pos = p as f64,
             PlayerCmd::SetPaused(p) => self.paused = p,
+            PlayerCmd::SetSpeed(permille) => self.speed = permille as f64 / 1000.0,
             PlayerCmd::Stop => self.loaded = None,
         }
     }
@@ -167,6 +171,8 @@ struct SimPeer {
     cancelled: Vec<TrackId>,
     /// Seeks the peer asked its player for.
     seeks: usize,
+    /// Speed changes the peer asked its player for.
+    speed_changes: usize,
     /// Downloads in flight now, and the most ever at once.
     active: usize,
     max_active: usize,
@@ -187,6 +193,7 @@ impl SimPeer {
             peer: Peer::new(now),
             player: FakePlayer::new(spec.playback_rate, ReportLag::from(&spec)),
             seeks: 0,
+            speed_changes: 0,
             fail_plan: HashMap::new(),
             attempts: HashMap::new(),
             cancelled: Vec::new(),
@@ -576,8 +583,10 @@ impl Sim {
                     p.cancelled.push(track);
                 }
                 PeerEffect::Player(cmd) => {
-                    if matches!(cmd, PlayerCmd::Seek(_)) {
-                        p.seeks += 1;
+                    match cmd {
+                        PlayerCmd::Seek(_) => p.seeks += 1,
+                        PlayerCmd::SetSpeed(_) => p.speed_changes += 1,
+                        _ => {}
                     }
                     p.player.apply(cmd, t)
                 }
@@ -632,6 +641,11 @@ impl Sim {
     /// Seeks `name` has asked its player for so far.
     pub fn seeks(&self, name: &str) -> usize {
         self.peers[&id(name)].seeks
+    }
+
+    /// Speed changes `name` has asked its player for so far.
+    pub fn speed_changes(&self, name: &str) -> usize {
+        self.peers[&id(name)].speed_changes
     }
 
     /// The position `name` shows on screen (`Peer::room_position`).

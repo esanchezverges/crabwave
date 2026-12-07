@@ -78,6 +78,9 @@ impl Mpv {
             // Own entry in the system volume mixer, so per-app settings saved for the
             // user's regular mpv (volume, balance) don't apply to crabwave.
             .arg("--audio-client-name=crabwave")
+            // Speed nudges (see `set_speed`) resample instead of time-stretching: a 0.5 %
+            // pitch change is inaudible, while the time-stretch filter smears the sound.
+            .arg("--audio-pitch-correction=no")
             // Files come from other peers' links: play them as media only. No yt-dlp hook,
             // no references to other files/URLs (EDL, playlists, .cue, ...).
             .args([
@@ -203,6 +206,23 @@ impl Mpv {
             .context("mpv volume is not a number")
     }
 
+    /// Playback speed in per mille of normal (1000 = 1x). Clamped to 0.9x-1.1x: only used
+    /// for small sync nudges.
+    pub async fn set_speed(&self, permille: i64) -> Result<()> {
+        let speed = permille.clamp(900, 1_100) as f64 / 1000.0;
+        self.command(json!(["set_property", "speed", speed]))
+            .await
+            .map(drop)
+    }
+
+    /// mpv's playback speed (1.0 = normal).
+    pub async fn speed(&self) -> Result<f64> {
+        self.command(json!(["get_property", "speed"]))
+            .await?
+            .as_f64()
+            .context("mpv speed is not a number")
+    }
+
     pub async fn set_paused(&self, paused: bool) -> Result<()> {
         self.command(json!(["set_property", "pause", paused]))
             .await
@@ -239,6 +259,7 @@ impl Mpv {
             }
             PlayerCmd::Seek(ms) => self.seek(ms).await,
             PlayerCmd::SetPaused(p) => self.set_paused(p).await,
+            PlayerCmd::SetSpeed(permille) => self.set_speed(permille).await,
             PlayerCmd::Stop => self.stop().await,
         }
     }

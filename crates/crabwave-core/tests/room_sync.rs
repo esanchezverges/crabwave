@@ -4,7 +4,7 @@ mod common;
 
 use common::{PeerSpec, Sim, track};
 use crabwave_core::leader::{REQUEST_BURST, REQUESTS_THROTTLED, START_LEAD_MS};
-use crabwave_core::peer::{DRIFT_THRESHOLD_MS, DownloadStatus};
+use crabwave_core::peer::{DRIFT_THRESHOLD_MS, DownloadStatus, NORMAL_SPEED, SPEED_START_MS};
 use crabwave_core::protocol::{MAX_FRAME, MAX_UPCOMING, MAX_URL, Message, PeerId, TrackId};
 
 /// Host plus two friends with skewed clocks, different latencies and download speeds.
@@ -946,8 +946,8 @@ fn a_paused_player_that_reports_low_is_not_seeked_every_second() {
 
 #[test]
 fn the_shown_position_only_moves_forward_while_the_player_is_corrected() {
-    // A player 2% fast is seeked back every few seconds; what the screen shows (the
-    // room's position) must not follow it back.
+    // A player 2% fast outruns the speed nudge and is seeked back about once a minute;
+    // what the screen shows (the room's position) must not follow it back.
     let mut sim = room();
     sim.join(
         "fast",
@@ -956,11 +956,11 @@ fn the_shown_position_only_moves_forward_while_the_player_is_corrected() {
             ..Default::default()
         },
     );
-    add(&mut sim, "ana", "song", 120_000);
+    add(&mut sim, "ana", "song", 300_000);
     sim.run_for(12_000);
     let (mut shown, mut played) = (sim.room_position("fast"), sim.position("fast"));
     let mut player_went_back = false;
-    for _ in 0..3_000 {
+    for _ in 0..15_000 {
         sim.step();
         let (now_shown, now_played) = (sim.room_position("fast"), sim.position("fast"));
         assert!(
@@ -985,10 +985,11 @@ fn seeks_during(sim: &mut Sim, name: &str, ms: i64) -> usize {
 }
 
 #[test]
-fn a_player_that_reports_behind_while_playing_is_not_seeked_every_second() {
+fn a_player_that_reports_behind_while_playing_is_not_seeked() {
     // Like mpv on a slow output (Bluetooth): after each seek it reports the target, then
-    // drops back by its latency and stays there. Above the drift threshold, that re-seeked
-    // every second forever, heard as stutter.
+    // drops back by its latency and stays there. Seeking can't fix that and used to loop,
+    // heard as stutter. Nudging the speed can: the player ends up ahead by its lag, so
+    // what it reports (what is heard) is on time.
     let lagging = PeerSpec {
         playing_report_lag_ms: 300,
         ..Default::default()
@@ -997,22 +998,22 @@ fn a_player_that_reports_behind_while_playing_is_not_seeked_every_second() {
     sim.join("ana", PeerSpec::default());
     sim.run_for(2_000);
     add(&mut sim, "host", "song", 300_000);
-    sim.run_for(10_000);
-    assert_eq!(sim.peer("host").report_lag(), -300);
+    sim.run_for(5_000);
 
-    assert_eq!(seeks_during(&mut sim, "host", 60_000), 0, "kept re-seeking");
-    assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
+    // 300 ms at 0.5 %: about a minute.
+    assert_eq!(seeks_during(&mut sim, "host", 90_000), 0, "seeked");
+    assert_eq!(sim.peer("host").speed(), NORMAL_SPEED, "still nudging");
+    let ahead = sim.position("host").unwrap() - sim.position("ana").unwrap();
+    assert!((ahead - 300).abs() <= 30, "host ahead by {ahead}");
 
-    // Learned once, for the next tracks too.
-    sim.send("host", Message::Skip);
-    sim.run_for(2_000);
-    let worst = sim.run_tracking_spread(10_000);
-    assert!(worst <= 20, "worst spread {worst}");
-    assert_eq!(seeks_during(&mut sim, "host", 30_000), 0);
+    // Nothing more to do: no more speed changes.
+    let changes = sim.speed_changes("host");
+    assert_eq!(seeks_during(&mut sim, "host", 60_000), 0);
+    assert_eq!(sim.speed_changes("host"), changes);
 }
 
 #[test]
-fn a_player_whose_reports_swing_is_not_seeked() {
+fn a_player_whose_reports_swing_is_not_corrected() {
     // mpv's position on a real output steps as its buffer refills: single reports can be
     // 300 ms low even though the music is on time.
     let jittery = PeerSpec {
@@ -1025,33 +1026,37 @@ fn a_player_whose_reports_swing_is_not_seeked() {
     add(&mut sim, "host", "song", 300_000);
     sim.run_for(5_000);
 
+    let changes = (sim.speed_changes("host"), sim.speed_changes("ana"));
     assert_eq!(seeks_during(&mut sim, "host", 60_000), 0);
     assert_eq!(seeks_during(&mut sim, "ana", 60_000), 0);
+    assert_eq!(
+        (sim.speed_changes("host"), sim.speed_changes("ana")),
+        changes
+    );
     assert!(sim.spread().unwrap() <= 20, "spread {:?}", sim.spread());
 }
 
 #[test]
-fn a_player_that_reports_behind_is_still_drift_corrected() {
+fn a_slightly_fast_player_is_kept_in_sync_without_seeks() {
+    // 0.2 % fast (real sound cards are off by far less): without correction 600 ms off
+    // after 5 min. Nudging the speed keeps it close, with no audible seek.
     let mut sim = Sim::new("host", PeerSpec::default());
     sim.join(
         "fast",
         PeerSpec {
             latency_ms: 30,
-            playback_rate: 1.02,
-            playing_report_lag_ms: 300,
+            playback_rate: 1.002,
             report_jitter_ms: 100,
             ..Default::default()
         },
     );
     sim.run_for(2_000);
-    add(&mut sim, "host", "song", 300_000);
-    sim.run_for(10_000);
+    add(&mut sim, "host", "song", 600_000);
+    sim.run_for(5_000);
 
-    // 2% fast: off by the threshold every ~12 s. The lag learned after a seek also holds
-    // the ~20 ms drifted during the cooldown (2% of 1 s): real players drift far slower.
     let seeks = sim.seeks("fast");
-    let worst = sim.run_tracking_spread(60_000);
-    assert!(worst <= DRIFT_THRESHOLD_MS + 40, "worst spread {worst}");
-    assert!(sim.seeks("fast") - seeks >= 3, "not corrected");
-    assert!(sim.seeks("fast") - seeks <= 6, "seeked too often");
+    let worst = sim.run_tracking_spread(300_000);
+    assert_eq!(sim.seeks("fast"), seeks, "seeked");
+    assert!(worst <= SPEED_START_MS + 30, "worst spread {worst}");
+    assert!(sim.speed_changes("fast") >= 4, "never nudged");
 }

@@ -63,19 +63,24 @@ which prints each new log line once. Ctrl-C and `/quit` leave through the same p
   `READY_TIMEOUT_MS` passes. Then `at = now + START_LEAD_MS`, so the message reaches
   everyone before it is due. Peers preload the track paused at 0 meanwhile.
 - **Late join:** the joiner downloads, then loads straight at the expected position.
-- **Drift:** each tick, peers compare the player's reported position with the expected one
-  and seek if it is more than 250 ms off while playing (20 ms while held), with a 1 s
-  cooldown between seeks. While playing, "off" is the highest of the last 20 reports
-  (`DRIFT_WINDOW`, 1 s), not one report: on a real output mpv's `time-pos` only moves when
-  it writes audio, so it stands still and then jumps (a sawtooth up to ~350 ms deep on
-  PulseAudio with a large buffer), and the highest report is the one right after a write.
-  It is also measured from the player's *report lag* (`Peer::report_lag`): if the first
-  window after a playing seek is still more than 125 ms off, that offset is how the player
-  reports (seeking again would land in the same place), not drift, and later checks are
-  made against it. Before this, single low reports past 250 ms re-seeked a correct player
-  every ~1.4 s, heard as stutter. While held, a position the player was already told to hold at
-  isn't checked again: real outputs (PulseAudio at least) report a paused position
-  ~100 ms below it, and re-seeking every second wouldn't change that.
+- **Drift:** each tick, peers compare the player's reported position with the expected one.
+  While playing, "off" is the highest of the last 20 reports (`DRIFT_WINDOW`, 1 s), not one
+  report: on a real output mpv's `time-pos` only moves when it writes audio, so it stands
+  still and then jumps (a sawtooth up to ~350 ms deep on PulseAudio with a large buffer),
+  and the highest report is the one right after a write. Every seek flushes the audio
+  output, a gap or skip you hear, so playing drift is corrected by **speed nudges**: past
+  80 ms off (`SPEED_START_MS`) the player runs 0.5 % faster or slower (`SetSpeed`, mpv
+  with `--audio-pitch-correction=no`, so it resamples: ~9 cents, inaudible) until within
+  20 ms (`SPEED_STOP_MS`) or past zero. That catches up 5 ms per second, far more than
+  sound cards drift. It also absorbs an output that keeps reporting behind after a seek
+  (its buffer and device latency): the player ends up ahead by that much, so what it
+  reports, what is heard, is on time. Seeks while playing are left for big jumps: more
+  than 1 s off (`DRIFT_THRESHOLD_MS`), or more than 250 ms (`SETTLE_THRESHOLD_MS`) on the
+  first check after a load or start, once (e.g. an audio device that took a second to
+  wake up), with a 1 s cooldown after each. Before speed nudges, seeks at 250 ms were heard
+  as regular stutter. While held, the tolerance is 20 ms; a position the player was already
+  told to hold at isn't checked again: real outputs (PulseAudio at least) report a paused
+  position ~100 ms below it, and re-seeking every second wouldn't change that.
 - **Display:** the time shown is the room's (`Peer::room_position`), not mpv's `time-pos`.
   Right after a seek mpv reports the target, then drops back by its output buffer
   (~0.5 s with PulseAudio) before climbing again, so its report goes back and forth around
@@ -84,7 +89,7 @@ which prints each new log line once. Ctrl-C and `/quit` leave through the same p
   output (Bluetooth: 100–300 ms) plays it later. A peer with output latency `L` computes its
   expected position at `host_now + L`, so it starts `L` early and stays `L` ahead while
   playing; held positions (paused, waiting to start) are not shifted. Changing `L` mid-track
-  re-seeks right away (the jump would otherwise hide under the 250 ms drift threshold). Range
+  re-seeks right away (the jump would otherwise only be nudged away, slowly). Range
   0–1000 ms (`MAX_OUTPUT_LATENCY_MS`, below `START_LEAD_MS` so a start still arrives in
   time). Negative values are refused: playing *behind* only helps someone else's slow output,
   and they should set their own offset. A resume is scheduled only 500 ms ahead, so a large

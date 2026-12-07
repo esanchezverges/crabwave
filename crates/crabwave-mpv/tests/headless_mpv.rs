@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
+use crabwave_core::player::PlayerCmd;
 use crabwave_mpv::Mpv;
 use tokio::time::sleep;
 
@@ -111,6 +112,31 @@ async fn load_seek_pause_and_stop() -> Result<()> {
 }
 
 /// Files from other peers are played as media, never followed to other files or URLs.
+#[tokio::test]
+async fn speed_nudges_are_applied_and_capped() -> Result<()> {
+    if !have_mpv() {
+        return Ok(());
+    }
+    let dir = scratch_dir("speed");
+    let wav = dir.join("tone.wav");
+    write_wav(&wav, 5)?;
+    let (mpv, _events) = Mpv::spawn(&["--ao=null"]).await?;
+    mpv.load(&wav, 0, false).await?;
+    wait_for_position(&mpv).await?;
+
+    mpv.apply(PlayerCmd::SetSpeed(1_005), |_| None).await?;
+    assert!((mpv.speed().await? - 1.005).abs() < 1e-9);
+    // Only small nudges: never past 0.9x-1.1x.
+    mpv.set_speed(2_000).await?;
+    assert!((mpv.speed().await? - 1.1).abs() < 1e-9);
+    mpv.set_speed(1_000).await?;
+    assert_eq!(mpv.speed().await?, 1.0);
+
+    mpv.quit().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn volume_is_set_capped_and_kept_across_tracks() -> Result<()> {
     if !have_mpv() {

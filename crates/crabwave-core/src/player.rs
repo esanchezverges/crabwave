@@ -12,5 +12,8 @@ pub enum PlayerCmd {
     },
     Seek(i64),
     SetPaused(bool),
+    /// Playback speed in per mille of normal (1000), kept across tracks. Used for small
+    /// nudges (±0.5 %) that correct drift without the audible gap of a seek.
+    SetSpeed(i64),
     Stop,
 }
