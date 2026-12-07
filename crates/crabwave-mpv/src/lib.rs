@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -65,6 +65,8 @@ pub struct Mpv {
     pending: Pending,
     next_id: AtomicU64,
     reply_timeout: Duration,
+    /// mpv older than 0.38: `loadfile` takes no playlist index (see [`Mpv::load`]).
+    old_loadfile: AtomicBool,
 }
 
 impl Mpv {
@@ -105,6 +107,7 @@ impl Mpv {
             pending,
             next_id: AtomicU64::new(1),
             reply_timeout: REPLY_TIMEOUT,
+            old_loadfile: AtomicBool::new(false),
         };
         Ok((mpv, events_rx))
     }
@@ -158,8 +161,22 @@ impl Mpv {
             secs(position_ms),
             if paused { "yes" } else { "no" }
         );
-        // mpv >= 0.38: loadfile <url> <flags> <index> <options>
-        self.command(json!(["loadfile", path, "replace", -1, options]))
+        // mpv >= 0.38: loadfile <url> <flags> <index> <options>. Older mpv (e.g. 0.37 in
+        // Ubuntu 24.04) has no <index> and rejects it as an invalid parameter: retry, and
+        // remember, the old form `loadfile <url> <flags> <options>`.
+        if !self.old_loadfile.load(Ordering::Relaxed) {
+            match self
+                .raw(json!(["loadfile", path, "replace", -1, &options]))
+                .await?
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e == "invalid parameter" => {
+                    self.old_loadfile.store(true, Ordering::Relaxed)
+                }
+                Err(e) => return Err(anyhow!("mpv: {e}")),
+            }
+        }
+        self.command(json!(["loadfile", path, "replace", options]))
             .await
             .map(drop)
     }
