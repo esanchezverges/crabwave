@@ -11,9 +11,9 @@ use crate::protocol::{
 };
 use crate::sync::{ClockSync, Expected};
 
-/// While playing, re-seek when the player is further off than this (beyond its
-/// [report lag](Peer::report_lag)).
-pub const DRIFT_THRESHOLD_MS: i64 = 250;
+/// DIAGNOSTIC BUILD (not for main): 60 s effectively turns off drift seeks while playing,
+/// to hear whether the stutter comes from them. Normal value: 250.
+pub const DRIFT_THRESHOLD_MS: i64 = 60_000;
 /// While playing, drift is judged on the highest of this many reports (1 s at the client's
 /// 50 ms tick), not on one report. On a real output mpv's position only moves when it
 /// writes audio: between writes it stands still while the music goes on, then jumps ahead
