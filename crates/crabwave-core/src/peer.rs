@@ -11,9 +11,26 @@ use crate::protocol::{
 };
 use crate::sync::{ClockSync, Expected};
 
-/// While playing, re-seek when the player is further off than this (beyond its
-/// [report lag](Peer::report_lag)).
-pub const DRIFT_THRESHOLD_MS: i64 = 250;
+/// While playing, seek only when the player is further off than this. Every seek flushes
+/// the audio output (a short gap or skip you can hear), so smaller drift is corrected by
+/// playing slightly faster or slower instead (see [`SPEED_START_MS`]). A late joiner loads
+/// straight at the right position and doesn't need a seek.
+pub const DRIFT_THRESHOLD_MS: i64 = 1_000;
+/// The first check after a track loads or starts is stricter: one seek right after a
+/// start (e.g. an audio device that took a second to wake up) is better than minutes of
+/// nudging. Only once, so a player that keeps reporting behind can't loop.
+pub const SETTLE_THRESHOLD_MS: i64 = 250;
+/// While playing, start nudging the player's speed when it is further off than this...
+pub const SPEED_START_MS: i64 = 80;
+/// ...and go back to normal speed once it is within this.
+pub const SPEED_STOP_MS: i64 = 20;
+/// How much faster or slower the player goes while nudged, in per mille of normal speed:
+/// 0.5 %, ~9 cents of pitch (mpv runs with `--audio-pitch-correction=no`, so it resamples
+/// rather than time-stretching, which is what sounds clean). Catches up 5 ms per second:
+/// far more than real players drift.
+pub const SPEED_NUDGE_PERMILLE: i64 = 5;
+/// Normal speed, in per mille.
+pub const NORMAL_SPEED: i64 = 1_000;
 /// While playing, drift is judged on the highest of this many reports (1 s at the client's
 /// 50 ms tick), not on one report. On a real output mpv's position only moves when it
 /// writes audio: between writes it stands still while the music goes on, then jumps ahead
@@ -21,9 +38,6 @@ pub const DRIFT_THRESHOLD_MS: i64 = 250;
 /// reports are mostly low; the highest one in a window is the one taken right after a
 /// write, the closest to the truth.
 pub const DRIFT_WINDOW: usize = 20;
-/// Largest report lag learned (see [`Peer::report_lag`]): more than this is mpv stalling,
-/// not an audio output.
-pub const MAX_REPORT_LAG_MS: i64 = 1_000;
 /// While held (paused / waiting to start) seeking is inaudible, so be strict.
 pub const HOLD_TOLERANCE_MS: i64 = 20;
 /// Give the player time to settle after a load/seek before correcting again.
@@ -140,11 +154,12 @@ pub struct Peer {
     /// While playing: `reported - expected` of the latest reports since the last
     /// seek settled, newest last, at most [`DRIFT_WINDOW`].
     drift: VecDeque<i64>,
-    /// How far the player's report sits from where it was just seeked to, once settled.
-    /// See [`Peer::report_lag`].
-    report_lag: i64,
-    /// A seek was made while playing: the next full drift window shows what it left.
-    checking_seek: bool,
+    /// How far the player's speed is from normal now, in per mille: 0 or
+    /// ±[`SPEED_NUDGE_PERMILLE`].
+    nudge: i64,
+    /// The next full drift window is the first since a load or start: see
+    /// [`SETTLE_THRESHOLD_MS`].
+    settling: bool,
     /// Tracks from [`Peer::add_many`] not sent to the leader yet, in order.
     pending_adds: VecDeque<TrackRef>,
     /// A mirror of the leader's rate limit on this peer's requests (`add`, `skip`, `pause`,
@@ -171,8 +186,8 @@ impl Peer {
             output_latency_ms: 0,
             resync: false,
             drift: VecDeque::new(),
-            report_lag: 0,
-            checking_seek: false,
+            nudge: 0,
+            settling: false,
             pending_adds: VecDeque::new(),
             requests: Bucket::new(REQUEST_BURST, REQUEST_INTERVAL_MS, now),
         }
@@ -237,14 +252,9 @@ impl Peer {
         }
     }
 
-    /// How far below (negative) or above where it was seeked to the player keeps
-    /// reporting while playing, learned from a seek that didn't help: mpv on a real output
-    /// reports the seek target, then drops back by its audio buffer and device latency
-    /// (Bluetooth: 200-300 ms) and stays there. A seek can't remove that, so it is not
-    /// drift; without this, a lag above [`DRIFT_THRESHOLD_MS`] re-seeked every second,
-    /// which was heard as stutter. Kept across tracks (it belongs to the output).
-    pub fn report_lag(&self) -> i64 {
-        self.report_lag
+    /// The speed this peer last gave its player, in per mille ([`NORMAL_SPEED`] = 1000).
+    pub fn speed(&self) -> i64 {
+        NORMAL_SPEED + self.nudge
     }
 
     pub fn download_status(&self, track: &TrackId) -> DownloadStatus {
@@ -426,6 +436,8 @@ impl Peer {
         let (position, hold) = (expected.position(), expected.is_hold());
 
         if self.loaded.as_ref() != Some(&track) {
+            // mpv keeps its speed across files.
+            out.extend(self.set_nudge(0));
             out.push(PeerEffect::Player(PlayerCmd::Load {
                 track: track.clone(),
                 position_ms: position,
@@ -437,7 +449,7 @@ impl Peer {
             self.last_seek_at = Some(now);
             self.resync = false;
             self.drift.clear();
-            self.checking_seek = false;
+            self.settling = true;
             return out;
         }
         let pausing = hold && !self.paused;
@@ -453,7 +465,8 @@ impl Peer {
         let steady = !hold && !starting && !self.resync;
         if !steady {
             self.drift.clear();
-            self.checking_seek = false;
+            out.extend(self.set_nudge(0));
+            self.settling = true;
         }
         match observed_position.filter(|_| !held_here) {
             Some(observed) if steady => out.extend(self.check_drift(now, observed, position)),
@@ -470,9 +483,6 @@ impl Peer {
                     self.last_seek_at = Some(now);
                     if hold {
                         self.held_at = Some(position);
-                    } else {
-                        // A latency change while playing: see what this seek leaves.
-                        self.checking_seek = true;
                     }
                 }
                 self.resync = false;
@@ -491,38 +501,56 @@ impl Peer {
             .is_none_or(|t| now - t >= SEEK_COOLDOWN_MS)
     }
 
-    /// Playing steadily: seek if the highest of the last [`DRIFT_WINDOW`] reports is more
-    /// than [`DRIFT_THRESHOLD_MS`] off, beyond the [report lag](Peer::report_lag).
-    fn check_drift(&mut self, now: LocalMs, observed: i64, position: i64) -> Option<PeerEffect> {
+    /// Sets the speed nudge, and the player's speed if it changed.
+    fn set_nudge(&mut self, nudge: i64) -> Option<PeerEffect> {
+        (nudge != std::mem::replace(&mut self.nudge, nudge))
+            .then(|| PeerEffect::Player(PlayerCmd::SetSpeed(NORMAL_SPEED + nudge)))
+    }
+
+    /// Playing steadily: judges the highest of the last [`DRIFT_WINDOW`] reports. Further
+    /// off than [`DRIFT_THRESHOLD_MS`] ([`SETTLE_THRESHOLD_MS`] on the first check after a
+    /// load or start): seek. Otherwise, past [`SPEED_START_MS`]: play
+    /// slightly faster or slower until within [`SPEED_STOP_MS`].
+    fn check_drift(&mut self, now: LocalMs, observed: i64, position: i64) -> Vec<PeerEffect> {
         if !self.cooled_down(now) {
-            return None;
+            return Vec::new();
         }
         if self.drift.len() == DRIFT_WINDOW {
             self.drift.pop_front();
         }
         self.drift.push_back(observed.saturating_sub(position));
-        if self.drift.len() < DRIFT_WINDOW {
-            return None;
+        // Positive: the player is ahead.
+        let Some(off) = self
+            .drift
+            .iter()
+            .copied()
+            .max()
+            .filter(|_| self.drift.len() == DRIFT_WINDOW)
+        else {
+            return Vec::new();
+        };
+        let threshold = if std::mem::take(&mut self.settling) {
+            SETTLE_THRESHOLD_MS
+        } else {
+            DRIFT_THRESHOLD_MS
+        };
+        if off.saturating_abs() > threshold {
+            self.last_seek_at = Some(now);
+            self.drift.clear();
+            // The seek lands on time: back to normal speed with it.
+            let mut out: Vec<_> = self.set_nudge(0).into_iter().collect();
+            out.push(PeerEffect::Player(PlayerCmd::Seek(position)));
+            return out;
         }
-        let off = self.drift.iter().copied().max()?;
-        let off_by = off.saturating_sub(self.report_lag).saturating_abs();
-        if std::mem::take(&mut self.checking_seek)
-            && off_by > DRIFT_THRESHOLD_MS / 2
-            && off.saturating_abs() <= MAX_REPORT_LAG_MS
-        {
-            // Right after a seek little has drifted yet: what is left is how the player
-            // reports, and seeking again would land in the same place. (Half the threshold:
-            // a lag just under it would still trip it every few seconds.)
-            self.report_lag = off;
-            return None;
-        }
-        if off_by <= DRIFT_THRESHOLD_MS {
-            return None;
-        }
-        self.last_seek_at = Some(now);
-        self.drift.clear();
-        self.checking_seek = true;
-        Some(PeerEffect::Player(PlayerCmd::Seek(position)))
+        let nudge = if off.saturating_abs() > SPEED_START_MS {
+            -off.signum() * SPEED_NUDGE_PERMILLE
+        } else if off.saturating_abs() < SPEED_STOP_MS || off.signum() == self.nudge.signum() {
+            // Close enough, or overshot past zero: stop nudging.
+            0
+        } else {
+            self.nudge
+        };
+        self.set_nudge(nudge).into_iter().collect()
     }
 }
 
